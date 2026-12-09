@@ -13,7 +13,7 @@
  *    cierres parciales y giros incluidos). Las posiciones aún abiertas se guardan al cerrarse.
  *
  * El broker solo ofrece las ejecuciones de la sesión en curso (00:00–23:00 de Madrid), así que el
- * sincronizador debe estar abierto mientras operas. Repite la sincronización cada 5 minutos.
+ * sincronizador debe estar abierto mientras operas. Repite la sincronización cada hora.
  *
  * Opciones:
  *   --once      sincroniza una vez y sale
@@ -33,7 +33,7 @@ const CONFIG_FILE = path.join(__dirname, ".sync-config.json");
 const SUPABASE_URL = "https://uvhtbmnrxvjgklbqsdwv.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_2ekGy6sfz9zwO4MqtQMAWg_50cQravb";
 const DEFAULT_APP_URL = "https://state-trading-lake.vercel.app";
-const DEFAULT_INTERVAL_MINUTES = 5;
+const DEFAULT_INTERVAL_MINUTES = 60;
 
 const ARGS = new Set(process.argv.slice(2));
 const ONCE = ARGS.has("--once");
