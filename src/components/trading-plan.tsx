@@ -105,17 +105,25 @@ function PlanProgressCard({
       </div>
 
       {/* Contadores */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+        <Stat label="Balas restantes">
+          <span className={p.muestraCompleta ? "text-slate-400" : "text-slate-900 dark:text-slate-100"}>
+            {Math.max(0, p.muestra - p.total)}
+            <span className="text-sm text-slate-400 font-medium"> de {p.muestra}</span>
+          </span>
+          <Sub>{Math.min(p.total, p.muestra)} usada{Math.min(p.total, p.muestra) === 1 ? "" : "s"} · cada operación gasta una</Sub>
+        </Stat>
+
         <Stat label="Resultado del plan">
           <span className={pnlColor(p.totalR)}>{rFmt(p.totalR)}</span>
           <Sub>{usd(p.totalPnl, true)} · {p.ganadas}G / {p.perdidas}P</Sub>
         </Stat>
 
-        <Stat label="Balas disponibles">
+        <Stat label="Margen hasta liquidación">
           <span className={p.balas <= 2 ? "text-rose-500" : p.balas <= 4 ? "text-amber-500" : "text-slate-900 dark:text-slate-100"}>
-            {p.balas}
+            {p.balas} R
           </span>
-          <Sub>colchón {usd(p.colchon)} ÷ {usd(plan.riesgoPorOperacion)}</Sub>
+          <Sub>colchón {usd(p.colchon)} · pérdidas de 1 R que aguantas</Sub>
         </Stat>
 
         {p.objetivo ? (
