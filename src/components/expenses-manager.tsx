@@ -837,7 +837,7 @@ export function ExpensesManager({
                   <option value="">Sin vincular (Gasto general)</option>
                   {accounts.map((acc) => (
                     <option key={acc.id} value={acc.id}>
-                      {acc.alias || acc.nombre || acc.id} ({acc.broker || "Apex"})
+                      {acc.alias || acc.nombre || acc.id} ({acc.broker || "Tradovate"})
                     </option>
                   ))}
                 </select>
@@ -984,7 +984,7 @@ export function ExpensesManager({
                   <option value="">Selecciona la cuenta fondeada...</option>
                   {accounts.map((acc) => (
                     <option key={acc.id} value={acc.id}>
-                      {acc.alias || acc.nombre || acc.id} ({acc.broker || "Apex"})
+                      {acc.alias || acc.nombre || acc.id} ({acc.broker || "Tradovate"})
                     </option>
                   ))}
                 </select>

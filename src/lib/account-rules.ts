@@ -57,15 +57,25 @@ export function isTrailingDrawdown(drawdownTipo?: string | null): boolean {
 }
 
 /**
- * Empresa de fondeo deducida del id de la cuenta (o del broker guardado).
+ * Empresa de fondeo deducida del id de la cuenta y, solo si el id no la indica, del broker guardado.
  * APEX… / PAAPEX… → Apex · LF… (LFE = LucidFlex evaluación) → Lucid.
+ * El id manda: la columna broker vale "Apex / Tradovate" por defecto en la BD, así que una cuenta
+ * Lucid creada sin broker explícito quedaba marcada como Apex.
  */
 export function detectPropFirm(accountId: string, broker?: string | null): string | null {
   const id = String(accountId || "").toUpperCase();
+  if (id.startsWith("APEX") || id.startsWith("PAAPEX")) return "Apex";
+  if (id.startsWith("LF")) return "Lucid";
   const b = String(broker || "").toLowerCase();
-  if (id.startsWith("APEX") || id.startsWith("PAAPEX") || b.includes("apex")) return "Apex";
-  if (id.startsWith("LF") || b.includes("lucid")) return "Lucid";
+  if (b.includes("apex")) return "Apex";
+  if (b.includes("lucid")) return "Lucid";
   return null;
+}
+
+/** Texto del broker para guardar: "Lucid / Tradovate", "Apex / Tradovate" o "Tradovate". */
+export function brokerLabel(accountId: string, broker?: string | null): string {
+  const firm = detectPropFirm(accountId, broker);
+  return firm ? `${firm} / Tradovate` : "Tradovate";
 }
 
 /** Nombre para mostrar con la empresa delante: "Lucid · Evaluación 25k (02)". */

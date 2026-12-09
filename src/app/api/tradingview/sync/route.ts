@@ -6,7 +6,7 @@ import { pairExecutions, getPointValue, type RawExecution } from "@/lib/executio
 import {
   getDefaultDrawdownMax,
   inferAccountSize,
-  detectPropFirm,
+  brokerLabel,
   getTrailingLockLevel,
   isTrailingDrawdown,
 } from "@/lib/account-rules";
@@ -74,6 +74,8 @@ export async function POST(req: Request) {
     let totalGuardadas = 0;
     let totalAbiertas = 0;
     const cuentasProcesadas: string[] = [];
+    const resets: string[] = [];
+    let agenteAntiguo = false;
 
     for (const accData of accountsList) {
       if (!accData) continue;
@@ -83,14 +85,18 @@ export async function POST(req: Request) {
 
       // Ignorar identificadores residuales de clearing de Tradovate y nombres genéricos
       // (versiones antiguas del sincronizador creaban una cuenta "APEX" al no encontrar el nombre)
-      if (accountId.startsWith("D724") || accountId === "Cuenta (88)" || accountId === "APEX") {
+      if (accountId === "APEX") {
+        agenteAntiguo = true;
+        continue;
+      }
+      if (accountId.startsWith("D724") || accountId === "Cuenta (88)") {
         continue;
       }
 
       const balanceRecibido = Number(accData.balance) > 0 ? Number(accData.balance) : 0;
 
       // Cuenta existente: se conservan su tamaño, alias y nivel de liquidación
-      const { data: existingAcc } = await supabase
+      let { data: existingAcc } = await supabase
         .from("trading_accounts")
         .select("*")
         .eq("id", accountId)
@@ -127,6 +133,41 @@ export async function POST(req: Request) {
           )
         : null;
 
+      // Reset de la cuenta en la prop firm (Lucid conserva el mismo id): la sesión arranca exactamente
+      // en el saldo inicial cuando el último saldo guardado era otro. La cuenta anterior y sus
+      // operaciones se archivan como "<id>-R<n>" (inactiva) y la cuenta viva empieza de cero.
+      let tradesArchivados = new Set<string>();
+      if (
+        existingAcc &&
+        pnlHoy !== null &&
+        balanceRecibido > 0 &&
+        Math.abs(balanceRecibido - pnlHoy - saldoInicial) < 0.5 &&
+        Math.abs(Number(existingAcc.saldo_actual) - saldoInicial) >= 1 &&
+        (tradingDayKey(existingAcc.updated_at) !== hoy ||
+          existingAcc.activa === false ||
+          Number(existingAcc.saldo_actual) <= Number(existingAcc.nivel_liquidacion))
+      ) {
+        const archivo = await archiveResetAccount(supabase, user.id, existingAcc);
+        if (archivo.error) {
+          return NextResponse.json(
+            { error: `No se pudo archivar el reset de ${accountId}: ${archivo.error}` },
+            { status: 500 }
+          );
+        }
+        resets.push(`${existingAcc.alias || accountId} → archivada como ${archivo.id}`);
+        existingAcc = { ...existingAcc, nivel_liquidacion: null, activa: true };
+      }
+      // Operaciones ya archivadas por un reset anterior: no se vuelven a pasar a la cuenta viva
+      if (trades.length > 0) {
+        const { data: archivadas } = await supabase
+          .from("trades")
+          .select("id")
+          .eq("user_id", user.id)
+          .like("account_id", `${accountId}-R%`);
+        tradesArchivados = new Set((archivadas || []).map((r: any) => r.id));
+        trades = trades.filter((t) => !tradesArchivados.has(t.id));
+      }
+
       // Drawdown según el tamaño: 25k → 1000, 50k → 2000
       const maxDd = getDefaultDrawdownMax(saldoInicial);
       // El nivel guardado se respeta si es más alto, pero nunca queda por debajo de inicial − drawdown
@@ -158,7 +199,8 @@ export async function POST(req: Request) {
         id: accountId,
         user_id: user.id,
         alias: existingAcc?.alias || alias,
-        broker: existingAcc?.broker || (detectPropFirm(accountId) ? `${detectPropFirm(accountId)} / Tradovate` : "Tradovate"),
+        // Se recalcula siempre desde el id: corrige las cuentas Lucid guardadas con el "Apex" por defecto
+        broker: brokerLabel(accountId, existingAcc?.broker),
         tipo: esFondeada ? "fondeada" : "evaluacion",
         tamano: saldoInicial,
         saldo_inicial: saldoInicial,
@@ -217,12 +259,25 @@ export async function POST(req: Request) {
       );
     }
 
+    if (agenteAntiguo && cuentasProcesadas.length === 0) {
+      return NextResponse.json(
+        {
+          error:
+            "Tu sincronizador es una versión antigua y no identifica la cuenta. " +
+            "Ciérralo y vuelve a abrir el lanzador (Sincronizar-Trading): se actualiza solo.",
+        },
+        { status: 426 }
+      );
+    }
+
     return NextResponse.json({
       success: true,
       message: `Sincronización correcta: ${totalGuardadas} operaciones en ${cuentasProcesadas.length} cuentas` +
-        (totalAbiertas > 0 ? ` (${totalAbiertas} posición abierta, se guardará al cerrarse)` : "") + ".",
+        (totalAbiertas > 0 ? ` (${totalAbiertas} posición abierta, se guardará al cerrarse)` : "") + "." +
+        (resets.length > 0 ? ` Reset detectado: ${resets.join("; ")}.` : ""),
       ordersCount: totalGuardadas,
       cuentas: cuentasProcesadas,
+      resets,
     });
   } catch (err: any) {
     console.error("[TV Desktop Sync Error]:", err);
@@ -231,4 +286,42 @@ export async function POST(req: Request) {
       { status: 500 }
     );
   }
+}
+
+/**
+ * Archiva una cuenta reseteada: copia la fila como "<id>-R<n>" (inactiva) y le pasa sus operaciones.
+ * No se puede renombrar el id (las operaciones lo referencian sin ON UPDATE CASCADE), así que se
+ * crea la copia, se mueven las operaciones y la fila original queda libre para la cuenta nueva.
+ */
+async function archiveResetAccount(
+  supabase: any,
+  userId: string,
+  acc: any
+): Promise<{ id?: string; error?: string }> {
+  const { data: previos } = await supabase
+    .from("trading_accounts")
+    .select("id")
+    .eq("user_id", userId)
+    .like("id", `${acc.id}-R%`);
+  const n = (previos || []).length + 1;
+  const archivoId = `${acc.id}-R${n}`;
+
+  const { created_at: _c, ...resto } = acc;
+  const { error: insErr } = await supabase.from("trading_accounts").insert({
+    ...resto,
+    id: archivoId,
+    alias: `${acc.alias || acc.id} · antes del reset ${n}`,
+    activa: false,
+    updated_at: new Date().toISOString(),
+  });
+  if (insErr) return { error: insErr.message };
+
+  const { error: movErr } = await supabase
+    .from("trades")
+    .update({ account_id: archivoId })
+    .eq("user_id", userId)
+    .eq("account_id", acc.id);
+  if (movErr) return { error: movErr.message };
+
+  return { id: archivoId };
 }
