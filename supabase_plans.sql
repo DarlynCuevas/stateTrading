@@ -8,6 +8,7 @@ create table if not exists public.trading_plans (
   user_id uuid references public.profiles(id) on delete cascade not null,
   nombre text not null,
   riesgo_por_operacion numeric not null default 100,   -- USD de stop por operación (1 R)
+  tolerancia_usd numeric not null default 5,           -- margen sobre el stop antes de "fuera de plan"
   muestra_operaciones integer not null default 10,     -- operaciones para evaluar el método
   objetivo_usd numeric,                                -- objetivo de la prueba (LucidFlex 25k: 1250)
   consistencia_pct numeric,                            -- máx. % del mejor día (LucidFlex evaluación: 40)

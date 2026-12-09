@@ -65,7 +65,7 @@ function PlanProgressCard({
               {plan.nombre} · {account?.nombre || account?.alias || "Cuenta"}
             </div>
             <div className="text-[11px] text-slate-500 dark:text-slate-400">
-              1 R = {usd(plan.riesgoPorOperacion)} · muestra de {plan.muestraOperaciones} operaciones
+              1 R = {usd(plan.riesgoPorOperacion)} (margen +{usd(plan.toleranciaUsd)}) · muestra de {plan.muestraOperaciones} operaciones
               {plan.setup ? ` · ${plan.setup}` : ""}
             </div>
           </div>
@@ -147,7 +147,8 @@ function PlanProgressCard({
         <Stat label="Fuera de plan">
           <span className={p.fueraDePlan > 0 ? "text-amber-500" : "text-emerald-500"}>{p.fueraDePlan}</span>
           <Sub>
-            {p.fueraDePlan > 0 ? "pérdidas mayores que 1 R" : "todas las pérdidas ≤ 1 R"}
+            stop &gt; {usd(p.limiteStop)} sin comisiones
+            {p.perdidaMedia > 0 ? ` · pérdida media ${usd(p.perdidaMedia)}` : ""}
             {p.diasConExceso > 0 ? ` · ${p.diasConExceso} días > ${plan.maxOpsDia} ops` : ""}
           </Sub>
         </Stat>
@@ -355,6 +356,11 @@ function PlanEditor({
             <label className={label}>Riesgo por operación (1 R, $)</label>
             <input className={input} inputMode="decimal" value={plan.riesgoPorOperacion}
               onChange={(e) => set("riesgoPorOperacion", num(e.target.value) ?? 0)} />
+          </div>
+          <div className="space-y-1">
+            <label className={label}>Margen sobre el stop ($)</label>
+            <input className={input} inputMode="decimal" value={plan.toleranciaUsd}
+              onChange={(e) => set("toleranciaUsd", num(e.target.value) ?? 0)} />
           </div>
           <div className="space-y-1">
             <label className={label}>Muestra (operaciones)</label>

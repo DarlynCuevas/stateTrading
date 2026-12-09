@@ -14,6 +14,7 @@ export interface TradingPlan {
   userId: string;
   nombre: string;
   riesgoPorOperacion: number; // 1 R en USD
+  toleranciaUsd: number; // margen sobre el stop antes de marcar "fuera de plan" (p. ej. 5 → 105 $)
   muestraOperaciones: number;
   objetivoUsd: number | null;
   consistenciaPct: number | null;
@@ -27,6 +28,7 @@ export interface TradingPlan {
 export const PLAN_PRESET: Omit<TradingPlan, "id" | "userId" | "asignaciones"> = {
   nombre: "Plan 10 balas",
   riesgoPorOperacion: 100,
+  toleranciaUsd: 5,
   muestraOperaciones: 10,
   objetivoUsd: 1250,
   consistenciaPct: 40,
@@ -35,8 +37,8 @@ export const PLAN_PRESET: Omit<TradingPlan, "id" | "userId" | "asignaciones"> = 
   reglas: "Sin entradas en la apertura de NY (15:15–15:45 Madrid) ni ±15 min alrededor de noticias de EE. UU.",
 };
 
-/** Una pérdida cuenta como "fuera de plan" si supera el riesgo en más de este margen (comisiones, slippage). */
-export const OUT_OF_PLAN_TOLERANCE = 0.1;
+/** Margen por defecto sobre el stop (USD) si el plan no lo tiene guardado. */
+export const DEFAULT_TOLERANCE_USD = 5;
 
 // ─── Supabase ───────────────────────────────────────────────────────────────
 
@@ -47,6 +49,7 @@ function fromRow(r: any): TradingPlan {
     userId: r.user_id,
     nombre: r.nombre,
     riesgoPorOperacion: Number(r.riesgo_por_operacion) || 100,
+    toleranciaUsd: r.tolerancia_usd != null ? Number(r.tolerancia_usd) : DEFAULT_TOLERANCE_USD,
     muestraOperaciones: Number(r.muestra_operaciones) || 10,
     objetivoUsd: r.objetivo_usd != null ? Number(r.objetivo_usd) : null,
     consistenciaPct: r.consistencia_pct != null ? Number(r.consistencia_pct) : null,
@@ -79,7 +82,7 @@ export async function loadPlans(userId: string): Promise<{ plans: TradingPlan[];
 
 export async function savePlan(plan: TradingPlan): Promise<{ success: boolean; error?: string }> {
   const supabase = createClient();
-  const { error } = await supabase.from("trading_plans").upsert({
+  const row: Record<string, unknown> = {
     id: plan.id,
     user_id: plan.userId,
     nombre: plan.nombre,
@@ -91,8 +94,15 @@ export async function savePlan(plan: TradingPlan): Promise<{ success: boolean; e
     setup: plan.setup,
     reglas: plan.reglas,
     asignaciones: plan.asignaciones,
+    tolerancia_usd: plan.toleranciaUsd,
     updated_at: new Date().toISOString(),
-  });
+  };
+  let { error } = await supabase.from("trading_plans").upsert(row);
+  // Si aún no existe la columna tolerancia_usd (falta ejecutar el SQL), se guarda el resto
+  if (error && /tolerancia_usd/.test(error.message)) {
+    delete row.tolerancia_usd;
+    ({ error } = await supabase.from("trading_plans").upsert(row));
+  }
   return error ? { success: false, error: error.message } : { success: true };
 }
 
@@ -131,6 +141,7 @@ export interface PlanTradeRow {
   symbol: string;
   type: string;
   netPnl: number;
+  perdidaBruta: number; // pérdida sin comisiones (lo que marca el stop); 0 si ganó
   r: number;
   fueraDePlan: boolean;
   dentroMuestra: boolean;
@@ -154,6 +165,8 @@ export interface PlanProgress {
   colchon: number;
   balas: number;
   fueraDePlan: number;
+  limiteStop: number; // riesgo + margen
+  perdidaMedia: number; // media de las pérdidas brutas (para compensar unas con otras)
   diasConExceso: number;
   objetivo: {
     usd: number;
@@ -197,6 +210,8 @@ export function computePlanProgress(
 
   const filas: PlanTradeRow[] = planOps.map((op, i) => {
     const net = op.netPnl ?? op.pnl ?? 0;
+    const bruto = typeof op.pnl === "number" ? op.pnl : net;
+    const perdidaBruta = bruto < 0 ? r2(-bruto) : 0;
     const riesgoOp = op.plan?.riesgoUsd || riesgo;
     return {
       id: op.id,
@@ -205,8 +220,10 @@ export function computePlanProgress(
       symbol: op.symbol,
       type: op.type,
       netPnl: net,
+      perdidaBruta,
       r: operationR(op, riesgo),
-      fueraDePlan: net < 0 && -net > riesgoOp * (1 + OUT_OF_PLAN_TOLERANCE),
+      // Fuera de plan solo si el stop (sin comisiones) supera el riesgo + el margen del plan
+      fueraDePlan: perdidaBruta > riesgoOp + plan.toleranciaUsd + 1e-9,
       dentroMuestra: i < plan.muestraOperaciones,
     };
   });
@@ -283,6 +300,8 @@ export function computePlanProgress(
     colchon,
     balas,
     fueraDePlan: filas.filter((f) => f.fueraDePlan).length,
+    limiteStop: r2(riesgo + plan.toleranciaUsd),
+    perdidaMedia: media(filas.filter((f) => f.perdidaBruta > 0).map((f) => f.perdidaBruta)),
     diasConExceso,
     objetivo,
     consistencia,
