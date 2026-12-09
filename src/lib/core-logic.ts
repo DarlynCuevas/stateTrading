@@ -9,6 +9,12 @@ import {
   HoldingTimeStats,
   PeriodSummary,
 } from "./types";
+import { tradingDayKey, weekdayOfDayKey, madridParts } from "./trading-day";
+
+/** Día de trading (00:00–23:00 Madrid) de una operación. */
+function tradeDayKey(t: ParsedTrade): string {
+  return tradingDayKey(parseSafeDate(t.openTime));
+}
 
 /**
  * Convierte cualquier valor string/number (ej: "500,00 USD", "-0.8741", "1.14401") en número limpio.
@@ -700,15 +706,10 @@ export function generateEquityCurve(
     runningBalance += t.netPnl;
     // Formatear hora corta (ej: 03-07 20:25)
     let shortTime = t.openTime;
-    try {
-      const d = new Date(t.openTime);
-      if (!isNaN(d.getTime())) {
-        shortTime = `${d.getDate().toString().padStart(2, "0")}/${(d.getMonth() + 1)
-          .toString()
-          .padStart(2, "0")} ${d.getHours().toString().padStart(2, "0")}:${d.getMinutes().toString().padStart(2, "0")}`;
-      }
-    } catch {
-      // mantener original
+    const mp = madridParts(t.openTime);
+    if (mp) {
+      const pad = (n: number) => String(n).padStart(2, "0");
+      shortTime = `${pad(mp.day)}/${pad(mp.month)} ${pad(mp.hour)}:${pad(mp.minute)}`;
     }
 
     data.push({
@@ -747,15 +748,8 @@ export function generateDailyDistribution(trades: ParsedTrade[]) {
   const dayNames = ["Domingo", "Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado"];
 
   trades.forEach((t) => {
-    let dayName = "Lunes"; // default fallback
-    try {
-      const d = new Date(t.openTime);
-      if (!isNaN(d.getTime())) {
-        dayName = dayNames[d.getDay()];
-      }
-    } catch {
-      // fallback
-    }
+    const key = tradeDayKey(t);
+    const dayName = key ? dayNames[weekdayOfDayKey(key)] : "Lunes";
 
     if (!daysMap[dayName]) {
       daysMap[dayName] = { day: dayName, pnl: 0, tradesCount: 0, wins: 0, losses: 0 };
@@ -806,8 +800,8 @@ export function generateCalendarData(
   const tradesByDate: Record<string, { pnl: number; count: number; wins: number; losses: number }> = {};
   trades.forEach((t) => {
     try {
-      const d = parseSafeDate(t.openTime);
-      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+      const key = tradeDayKey(t);
+      if (!key) return;
       if (!tradesByDate[key]) {
         tradesByDate[key] = { pnl: 0, count: 0, wins: 0, losses: 0 };
       }
@@ -898,20 +892,14 @@ export function detectTradesMonth(trades: ParsedTrade[]): { year: number; month:
   if (!trades || trades.length === 0) return { year: now.getFullYear(), month: now.getMonth() };
 
   // Buscar la fecha de trade más reciente
-  let latestDate: Date | null = null;
+  let latestKey = "";
   trades.forEach((t) => {
-    try {
-      const d = parseSafeDate(t.openTime);
-      if (!latestDate || d.getTime() > latestDate.getTime()) {
-        latestDate = d;
-      }
-    } catch {
-      // skip
-    }
+    const key = tradeDayKey(t);
+    if (key > latestKey) latestKey = key;
   });
 
-  if (latestDate) {
-    return { year: (latestDate as Date).getFullYear(), month: (latestDate as Date).getMonth() };
+  if (latestKey) {
+    return { year: Number(latestKey.slice(0, 4)), month: Number(latestKey.slice(5, 7)) - 1 };
   }
   return { year: now.getFullYear(), month: now.getMonth() };
 }
@@ -996,15 +984,7 @@ export function generateHourlyPerformance(trades: ParsedTrade[]): HourlyPerforma
   const hoursMap: Record<number, { trades: number; wins: number; netPnl: number }> = {};
 
   trades.forEach((t) => {
-    let hour = 14; // Default por defecto (horario NY pre-open si no hay hora)
-    try {
-      const d = new Date(t.openTime);
-      if (!isNaN(d.getTime())) {
-        hour = d.getHours();
-      }
-    } catch {
-      // fallback
-    }
+    const hour = madridParts(parseSafeDate(t.openTime))?.hour ?? 14;
     if (!hoursMap[hour]) {
       hoursMap[hour] = { trades: 0, wins: 0, netPnl: 0 };
     }
@@ -1035,7 +1015,7 @@ export function generateDailyFrequencyAnalysis(trades: ParsedTrade[]): DailyFreq
   const daysMap: Record<string, { count: number; netPnl: number; wins: number }> = {};
 
   trades.forEach((t) => {
-    const dayKey = t.openTime ? t.openTime.split(" ")[0] : "Sin fecha";
+    const dayKey = tradeDayKey(t) || "Sin fecha";
     if (!daysMap[dayKey]) {
       daysMap[dayKey] = { count: 0, netPnl: 0, wins: 0 };
     }
@@ -1182,7 +1162,9 @@ export function generatePeriodSummaries(
   > = {};
 
   trades.forEach((t) => {
-    const d = parseSafeDate(t.openTime);
+    const dayKey = tradeDayKey(t);
+    if (!dayKey) return;
+    const d = new Date(`${dayKey}T12:00:00`);
 
     let periodId = "";
     let label = "";
@@ -1223,7 +1205,6 @@ export function generatePeriodSummaries(
       p.grossLoss += Math.abs(t.netPnl);
     }
 
-    const dayKey = t.openTime.split(" ")[0];
     p.dayPnLs[dayKey] = (p.dayPnLs[dayKey] || 0) + t.netPnl;
   });
 

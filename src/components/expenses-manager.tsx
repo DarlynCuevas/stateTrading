@@ -17,6 +17,7 @@ import {
   calculateFinanceSummary,
 } from "@/lib/expenses";
 import { Account } from "@/lib/operations";
+import { madridTodayKey } from "@/lib/trading-day";
 import {
   Wallet,
   DollarSign,
@@ -71,7 +72,7 @@ export function ExpensesManager({
   const [showPayoutModal, setShowPayoutModal] = React.useState(false);
 
   // Form states for Expense
-  const [expFecha, setExpFecha] = React.useState(() => new Date().toISOString().slice(0, 10));
+  const [expFecha, setExpFecha] = React.useState(() => madridTodayKey());
   const [expEmpresa, setExpEmpresa] = React.useState(POPULAR_FIRMS[0]);
   const [expEmpresaCustom, setExpEmpresaCustom] = React.useState("");
   const [expTipo, setExpTipo] = React.useState<ExpenseCategory>("evaluacion");
@@ -80,7 +81,7 @@ export function ExpensesManager({
   const [expNotas, setExpNotas] = React.useState("");
 
   // Form states for Payout
-  const [payFecha, setPayFecha] = React.useState(() => new Date().toISOString().slice(0, 10));
+  const [payFecha, setPayFecha] = React.useState(() => madridTodayKey());
   const [payEmpresa, setPayEmpresa] = React.useState(POPULAR_FIRMS[0]);
   const [payEmpresaCustom, setPayEmpresaCustom] = React.useState("");
   const [payCuentaId, setPayCuentaId] = React.useState("");

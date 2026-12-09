@@ -18,11 +18,11 @@ import {
   generatePnlDistribution,
   generateHourlyPerformance,
 } from "@/lib/core-logic";
-import { getAuditData, Operation, Account, isAccountBurned } from "@/lib/operations";
+import { Operation, Account, isAccountBurned } from "@/lib/operations";
+import { tradingDayKey, currentTradingDayKey } from "@/lib/trading-day";
 import {
   getTeamMembers,
   loadUserDataFromSupabase,
-  syncLocalStateToSupabase,
   updateTradeJournalInSupabase,
   UserProfile,
 } from "@/lib/team-sync";
@@ -122,7 +122,6 @@ export default function Home() {
   // ─── Team & User Multi-profile state ──────────────────────────────
   const [teamMembers, setTeamMembers] = React.useState<UserProfile[]>([]);
   const [selectedTraderId, setSelectedTraderId] = React.useState<string>("me");
-  const [syncing, setSyncing] = React.useState(false);
   const [syncStatus, setSyncStatus] = React.useState<string | null>(null);
   const [syncingTV, setSyncingTV] = React.useState(false);
   const [showSyncModal, setShowSyncModal] = React.useState(false);
@@ -275,20 +274,6 @@ export default function Home() {
       cancelled = true;
     };
   }, [user, selectedTraderId]);
-
-  const handleSyncToSupabase = async () => {
-    setSyncing(true);
-    setSyncStatus(null);
-    const res = await syncLocalStateToSupabase();
-    setSyncing(false);
-    setSyncStatus(res.message);
-    if (res.success && user?.id) {
-      const refreshed = await loadUserDataFromSupabase(user.id);
-      setAuditData(refreshed);
-      getTeamMembers().then((members) => setTeamMembers(members));
-    }
-    setTimeout(() => setSyncStatus(null), 4000);
-  };
 
   // ─── Cuenta seleccionada (por defecto "active" = solo cuentas vivas) ──
   const [selectedAccount, setSelectedAccount] = React.useState<string>("active");
@@ -480,11 +465,12 @@ export default function Home() {
   }, [filteredOps]);
 
   // ─── Operaciones y PnL de Hoy (para el Pre-Mercado & Rutina) ─────
-  const todayDateStr = React.useMemo(() => new Date().toISOString().slice(0, 10), []);
+  // Día de trading de futuros (00:00–23:00 Madrid), no la fecha UTC
+  const todayDateStr = currentTradingDayKey();
   const todayOps = React.useMemo(() => {
     return filteredOps.filter((op) => {
       const time = op.closeTime || op.openTime;
-      return time && time.slice(0, 10) === todayDateStr;
+      return time && tradingDayKey(time) === todayDateStr;
     });
   }, [filteredOps, todayDateStr]);
 

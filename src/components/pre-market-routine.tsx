@@ -3,6 +3,7 @@
 import * as React from "react";
 import { createPortal } from "react-dom";
 import { Operation } from "@/lib/operations";
+import { currentTradingDayKey } from "@/lib/trading-day";
 import { getTodayNewsStatus } from "@/lib/economic-calendar";
 import {
   Compass,
@@ -70,7 +71,7 @@ export function PreMarketRoutine({ todayOperations, todayPnl }: PreMarketRoutine
     setMounted(true);
   }, []);
 
-  const todayStr = React.useMemo(() => new Date().toISOString().slice(0, 10), []);
+  const todayStr = React.useMemo(() => currentTradingDayKey(), []);
   const storageKey = `statetrading_routine_${todayStr}`;
 
   const [routine, setRoutine] = React.useState<DailyRoutineData | null>(null);

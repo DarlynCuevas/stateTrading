@@ -1,4 +1,6 @@
-import { Account, Operation } from "@/lib/operations";
+import type { Account, Operation } from "@/lib/operations";
+import { getDefaultDrawdownMax, getDefaultProfitTarget } from "./account-rules";
+import { tradingDayKey, currentTradingDayKey } from "./trading-day";
 
 export interface AccountRiskMetrics {
   accountId: string;
@@ -58,28 +60,7 @@ export interface AccountRiskMetrics {
   };
 }
 
-/**
- * Retorna el drawdown máximo estándar según el tamaño de cuenta si no está especificado
- */
-export function getDefaultDrawdownMax(tamano: number): number {
-  if (tamano <= 25000) return 1500;
-  if (tamano <= 50000) return 2500;
-  if (tamano <= 100000) return 3000;
-  if (tamano <= 150000) return 4500;
-  if (tamano <= 250000) return 6000;
-  return 2500;
-}
-
-/**
- * Retorna el objetivo de beneficio estándar de evaluación según tamaño
- */
-export function getDefaultProfitTarget(tamano: number): number {
-  if (tamano <= 25000) return 1500;
-  if (tamano <= 50000) return 3000;
-  if (tamano <= 100000) return 6000;
-  if (tamano <= 150000) return 9000;
-  return 3000;
-}
+export { getDefaultDrawdownMax, getDefaultProfitTarget, inferAccountSize } from "./account-rules";
 
 /**
  * Calcula todas las métricas de riesgo, consistencia y payouts para una cuenta
@@ -137,7 +118,8 @@ export function calculateAccountRiskMetrics(
   accountOps.forEach((op) => {
     const timeStr = op.closeTime || op.openTime;
     if (!timeStr) return;
-    const dayKey = timeStr.slice(0, 10);
+    const dayKey = tradingDayKey(timeStr);
+    if (!dayKey) return;
     const pnl = op.netPnl ?? op.pnl ?? 0;
     dailyPnlMap[dayKey] = (dailyPnlMap[dayKey] || 0) + pnl;
   });
@@ -206,9 +188,9 @@ export function calculateAccountRiskMetrics(
       .filter((op) => op.cuentaId === account.id && op.openTime)
       .sort((a, b) => new Date(a.openTime).getTime() - new Date(b.openTime).getTime());
     if (accountOps.length > 0 && accountOps[0].openTime) {
-      fechaInicioStr = accountOps[0].openTime.slice(0, 10);
+      fechaInicioStr = tradingDayKey(accountOps[0].openTime);
     } else {
-      fechaInicioStr = new Date().toISOString().slice(0, 10);
+      fechaInicioStr = currentTradingDayKey();
     }
   }
 

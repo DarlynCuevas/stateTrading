@@ -2,8 +2,23 @@
 
 /**
  * StateTrading Desktop Sync Agent
- * Sincroniza órdenes desde TradingView Desktop local hacia la base de datos de StateTrading.
- * No requiere instalar dependencias adicionales (usa el motor estándar de Node.js).
+ * Sincroniza las ejecuciones de TradingView Desktop (broker conectado, p. ej. Tradovate)
+ * con la base de datos de StateTrading. Solo usa Node.js estándar (v22 o superior).
+ *
+ * Cómo funciona:
+ *  - Se conecta a TradingView Desktop por el puerto de depuración 9222.
+ *  - Para CADA cuenta del broker pide al broker, por su id, el saldo, el historial de órdenes y
+ *    las ejecuciones de la sesión. No cambia la cuenta activa de TradingView ni lee la pantalla.
+ *  - Envía las ejecuciones crudas a la web, que las empareja en operaciones (entradas escalonadas,
+ *    cierres parciales y giros incluidos). Las posiciones aún abiertas se guardan al cerrarse.
+ *
+ * El broker solo ofrece las ejecuciones de la sesión en curso (00:00–23:00 de Madrid), así que el
+ * sincronizador debe estar abierto mientras operas. Repite la sincronización cada 5 minutos.
+ *
+ * Opciones:
+ *   --once      sincroniza una vez y sale
+ *   --dry-run   lee TradingView y muestra lo que enviaría, sin subir nada
+ *   --local     permite usar una URL localhost guardada en la configuración (desarrollo)
  */
 
 import fs from "fs";
@@ -18,12 +33,15 @@ const CONFIG_FILE = path.join(__dirname, ".sync-config.json");
 const SUPABASE_URL = "https://uvhtbmnrxvjgklbqsdwv.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_2ekGy6sfz9zwO4MqtQMAWg_50cQravb";
 const DEFAULT_APP_URL = "https://state-trading-lake.vercel.app";
+const DEFAULT_INTERVAL_MINUTES = 5;
+
+const ARGS = new Set(process.argv.slice(2));
+const ONCE = ARGS.has("--once");
+const DRY_RUN = ARGS.has("--dry-run");
+const ALLOW_LOCAL = ARGS.has("--local");
 
 function askQuestion(query) {
-  const rl = readline.createInterface({
-    input: process.stdin,
-    output: process.stdout,
-  });
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   return new Promise((resolve) =>
     rl.question(query, (ans) => {
       rl.close();
@@ -46,14 +64,15 @@ async function loadOrPromptConfig() {
   console.log("       StateTrading · Sincronizador de Escritorio       ");
   console.log("========================================================\n");
 
-  if (!config.appUrl || config.appUrl.includes("localhost:3000") || config.appUrl.includes("127.0.0.1:3000")) {
+  const isLocalUrl = (u) => /localhost|127\.0\.0\.1/.test(u || "");
+  if (!config.appUrl || (isLocalUrl(config.appUrl) && !ALLOW_LOCAL)) {
     config.appUrl = DEFAULT_APP_URL;
   }
 
   if (!config.email) {
+    console.log("Configuración inicial (solo se pide la primera vez):");
     config.email = await askQuestion("Tu correo registrado en StateTrading: ");
   }
-
   if (!config.password) {
     config.password = await askQuestion("Tu contraseña de StateTrading: ");
   }
@@ -63,38 +82,117 @@ async function loadOrPromptConfig() {
 }
 
 async function authenticate(email, password) {
-  process.stdout.write(`[1/4] Autenticando con StateTrading (${email})... `);
   const res = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
     method: "POST",
-    headers: {
-      apikey: SUPABASE_ANON_KEY,
-      "Content-Type": "application/json",
-    },
+    headers: { apikey: SUPABASE_ANON_KEY, "Content-Type": "application/json" },
     body: JSON.stringify({ email, password }),
   });
-
   const data = await res.json();
   if (!res.ok || !data.access_token) {
-    console.log("❌ Error");
-    throw new Error(
-      data.error_description || data.msg || "Credenciales incorrectas en StateTrading"
-    );
+    const err = new Error(data.error_description || data.msg || "Credenciales incorrectas en StateTrading");
+    err.fatal = res.status === 400 || res.status === 401;
+    throw err;
   }
-
-  console.log("✓ Correcto");
   return data.access_token;
 }
 
+// Script que se ejecuta DENTRO de TradingView. Solo hace peticiones de lectura (GET) al broker.
+const EXTRACTOR_SCRIPT = `(async function () {
+  try {
+    const trading = window.TradingViewApi && window.TradingViewApi._tradingService && window.TradingViewApi._tradingService.trading();
+    if (!trading) return { error: "TradingView no tiene activo el panel de trading" };
+    const broker = trading._activeBroker;
+    if (!broker) return { error: "No hay ningún broker conectado en TradingView" };
+    const conn = broker._brokerConnection;
+    if (!conn || typeof conn._restFetch !== "function" || typeof conn._currentRequestsEnvironment !== "function") {
+      return { error: "Esta versión de TradingView no permite leer el broker (falta el acceso REST)" };
+    }
+
+    const env = conn._currentRequestsEnvironment();
+    const flags = typeof conn._ensuredConfigFlags === "function" ? conn._ensuredConfigFlags() : {};
+    const get = (meta) => conn._restFetch({
+      requestMetainfo: meta,
+      method: "GET",
+      accessToken: conn._getAccessToken(),
+      includeCredentials: flags.supportCredentialsHeader,
+    });
+
+    let accounts = (conn._accounts || []).map((a) => ({ id: String(a.id), name: String(a.name || a.id) }));
+    const current = broker.currentAccount ? String(broker.currentAccount()) : null;
+    if (accounts.length === 0 && current) accounts = [{ id: current, name: current }];
+
+    const warnings = [];
+    const out = [];
+
+    for (const acc of accounts) {
+      const entry = { accountId: acc.name, brokerAccountId: acc.id, balance: 0, executions: [], instruments: [] };
+
+      try {
+        const st = await get(env.accountStateRequestMetainfo(acc.id));
+        entry.balance = Number(st && (st.balance != null ? st.balance : st.equity)) || 0;
+      } catch (e) { warnings.push(acc.name + " · saldo: " + e.message); }
+
+      // Instrumentos con actividad hoy: órdenes ejecutadas y posiciones abiertas
+      const instruments = new Set();
+      try {
+        const hist = await get(env.ordersHistoryRequestMetainfo(acc.id));
+        for (const o of hist || []) {
+          if (o && o.instrument && ((Number(o.filledQty) || 0) > 0 || String(o.status).toLowerCase() === "filled")) instruments.add(o.instrument);
+        }
+      } catch (e) { warnings.push(acc.name + " · historial de órdenes: " + e.message); }
+      try {
+        const pos = await get(env.positionsRequestMetainfo(acc.id));
+        for (const p of pos || []) if (p && p.instrument) instruments.add(p.instrument);
+      } catch (e) { /* no todas las cuentas exponen posiciones */ }
+
+      const raw = [];
+      try { raw.push(...((await get(env.executionsRequestMetainfo(acc.id, {}))) || [])); }
+      catch (e) { warnings.push(acc.name + " · ejecuciones: " + e.message); }
+      for (const inst of instruments) {
+        try { raw.push(...((await get(env.executionsRequestMetainfo(acc.id, { instrument: inst }))) || [])); }
+        catch (e) { warnings.push(acc.name + " · ejecuciones " + inst + ": " + e.message); }
+      }
+      // Caché de la cuenta activa (mismo formato REST), por si acaso
+      if (acc.id === current && Array.isArray(conn._restExecutions)) raw.push(...conn._restExecutions);
+
+      const seen = new Set();
+      for (const e of raw) {
+        if (!e || e.id == null) continue;
+        const id = String(e.id);
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const sideStr = String(e.side).toLowerCase();
+        let time = Number(e.time);
+        if (time < 1e12) time *= 1000; // el broker da segundos
+        const commission = Number(e.commission);
+        entry.executions.push({
+          id,
+          symbol: String(e.instrument || e.symbol || ""),
+          side: sideStr === "buy" || sideStr === "1" ? "buy" : "sell",
+          qty: Math.abs(Number(e.qty)) || 0,
+          price: Number(e.price) || 0,
+          time,
+          commission: commission ? Math.abs(commission) : null,
+        });
+      }
+      entry.instruments = Array.from(instruments);
+      out.push(entry);
+    }
+
+    return { accounts: out, warnings };
+  } catch (e) {
+    return { error: e.message };
+  }
+})()`;
+
 async function extractTradingViewData(port = 9222) {
-  process.stdout.write("[2/4] Conectando a TradingView Desktop (puerto 9222)... ");
   let listRes;
   try {
     listRes = await fetch(`http://127.0.0.1:${port}/json/list`);
   } catch {
-    console.log("❌ Error");
     throw new Error(
-      `No se pudo conectar a TradingView Desktop en el puerto ${port}.\n` +
-      `-> Asegúrate de haber iniciado TradingView usando el acceso de sincronización (puerto 9222).`
+      `No se pudo conectar a TradingView Desktop en el puerto ${port}. ` +
+        `Ábrelo con el acceso de sincronización (Abrir-TradingView).`
     );
   }
 
@@ -102,372 +200,128 @@ async function extractTradingViewData(port = 9222) {
   const chartTarget =
     targets.find((t) => t.type === "page" && /tradingview\.com\/chart/i.test(t.url)) ||
     targets.find((t) => t.type === "page" && /tradingview/i.test(t.url));
-
   if (!chartTarget || !chartTarget.webSocketDebuggerUrl) {
-    console.log("❌ Error");
-    throw new Error("No se encontró ningún gráfico abierto en TradingView Desktop.");
+    throw new Error("No hay ningún gráfico abierto en TradingView Desktop.");
   }
-
-  console.log("✓ Conectado");
-  process.stdout.write("[3/4] Leyendo operaciones y cuenta en vivo... ");
 
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(chartTarget.webSocketDebuggerUrl);
-
-    const extractorScript = `(async function() {
-      try {
-        const trading = window.TradingViewApi && window.TradingViewApi._tradingService && window.TradingViewApi._tradingService.trading();
-        if (!trading) return { error: "TradingView no tiene activo el servicio de trading" };
-
-        const broker = trading._activeBroker;
-        if (!broker) return { error: "No hay broker conectado en TradingView" };
-        const conn = broker._brokerConnection;
-
-        function getPointValue(sym) {
-          const upper = String(sym).toUpperCase();
-          // Evaluar siempre primero los contratos Micro para que 'MNQ' no sea interceptado por 'NQ'
-          if (upper.includes('MNQ')) return 2;
-          if (upper.includes('NQ')) return 20;
-          if (upper.includes('MES')) return 5;
-          if (upper.includes('ES')) return 50;
-          if (upper.includes('MGC')) return 10;
-          if (upper.includes('GC')) return 100;
-          if (upper.includes('MYM')) return 0.5;
-          if (upper.includes('YM')) return 5;
-          if (upper.includes('M2K')) return 10;
-          if (upper.includes('RTY')) return 50;
-          return 1;
-        }
-
-        function pairExecutions(execs) {
-          execs.sort((a, b) => a.time - b.time);
-          const trades = [];
-          const openPositions = {};
-          for (let e of execs) {
-            const sym = e.symbolDisplayName || e.symbol || 'UNKNOWN';
-            const cleanSym = sym.replace(/[^A-Za-z0-9]/g, '');
-            if (!openPositions[cleanSym]) openPositions[cleanSym] = [];
-            const queue = openPositions[cleanSym];
-
-            if (queue.length > 0 && queue[0].side !== e.side) {
-              const openFill = queue.shift();
-              const isLong = openFill.side === 1;
-              const entryPrice = openFill.price;
-              const exitPrice = e.price;
-              const diff = isLong ? (exitPrice - entryPrice) : (entryPrice - exitPrice);
-              const pv = getPointValue(cleanSym);
-              const grossPnl = Number((diff * pv * e.qty).toFixed(2));
-              const commission = Number((1.04 * 2 * e.qty).toFixed(2));
-              const netPnl = Number((grossPnl - commission).toFixed(2));
-
-              trades.push({
-                id: 'TV-' + openFill.id + '-' + e.id,
-                symbol: cleanSym,
-                type: isLong ? 'COMPRA' : 'VENTA',
-                openTime: new Date(openFill.time).toISOString(),
-                closeTime: new Date(e.time).toISOString(),
-                entryPrice,
-                exitPrice,
-                quantity: e.qty,
-                pnl: grossPnl,
-                commission,
-                netPnl,
-                resultado: netPnl > 0 ? 'TP' : (netPnl < 0 ? 'SL' : 'BE')
-              });
-            } else {
-              queue.push(e);
-            }
-          }
-          return trades;
-        }
-
-        let accountsToScan = (conn && conn._accounts && conn._accounts.length > 0)
-          ? conn._accounts
-          : (broker.accounts && typeof broker.accounts === 'function' ? broker.accounts() : (broker._accounts || []));
-
-        if (!accountsToScan || accountsToScan.length === 0) {
-          const cur = broker.currentAccount ? broker.currentAccount() : 'default';
-          accountsToScan = [{ id: cur, name: cur }];
-        }
-
-        const origAcc = broker.currentAccount ? broker.currentAccount() : null;
-        const allAccounts = [];
-
-        for (let acc of accountsToScan) {
-          try {
-            if (conn && conn.setCurrentAccount) {
-              await conn.setCurrentAccount(acc.id);
-            }
-            // Esperar 2.5s para que TradingView cargue saldos y ejecuciones de esta cuenta
-            await new Promise(r => setTimeout(r, 2500));
-
-            // Extraer nombre real de la cuenta
-            let finalName = acc.name || acc.accountName || acc.title || "";
-            if (!finalName || (typeof finalName === 'string' && finalName.startsWith("D724"))) {
-              const domName = document.querySelector('[data-qa-id="account-selector"] [class*="accountName"]')?.textContent?.trim() ||
-                              document.querySelector('[class*="accountName"]')?.textContent?.trim();
-              if (domName && !domName.startsWith("D724")) {
-                finalName = domName;
-              } else {
-                finalName = String(acc.id || "APEX");
-              }
-            }
-
-            // Leer saldo (netLiq)
-            let balance = 0;
-            const summaryTable = conn._accountManagerTablesData ? conn._accountManagerTablesData['0'] : null;
-            if (summaryTable) {
-              const row = Array.isArray(summaryTable) ? summaryTable[0] : (Array.isArray(summaryTable[0]) ? summaryTable[0][0] : null);
-              if (row && row.netLiq) balance = parseFloat(row.netLiq) || 0;
-            }
-
-            if (!balance) {
-              const summaryFields = document.querySelectorAll('[class*="accountSummaryField"]');
-              for (let field of summaryFields) {
-                const title = field.querySelector('[class*="title"]')?.textContent || "";
-                const val = field.querySelector('[class*="value"]')?.textContent || "";
-                if (/valoraci|balance|equity|patrimonio/i.test(title)) {
-                  balance = parseFloat(val.split('.').join('').replace(',', '.')) || 0;
-                  break;
-                }
-              }
-            }
-
-            // RECOLECCIÓN MULTI-ACTIVO: Recoger ejecuciones de todas las fuentes internas de TradingView
-            // para no limitarse únicamente al símbolo abierto en el gráfico (_tvExecutions)
-            const allExecs = [];
-            const seenExecKeys = new Set();
-
-            function addExec(rawE) {
-              if (!rawE) return;
-              const sym = rawE.symbolDisplayName || rawE.symbol || "";
-              if (!sym) return;
-              const price = parseFloat(rawE.price || rawE.avgPrice) || 0;
-              const qty = parseFloat(rawE.qty || rawE.filledQty) || 1;
-              const time = rawE.time ? new Date(rawE.time).getTime() : (rawE.timestamp ? new Date(rawE.timestamp).getTime() : Date.now());
-              const sideStr = String(rawE.side || rawE.type || "").toLowerCase();
-              const side = sideStr.includes("buy") || sideStr.includes("compra") || rawE.side === 1 ? 1 : 2;
-              const id = String(rawE.id || rawE.execId || rawE.orderId || (sym + "-" + time + "-" + price));
-
-              // Clave de desduplicación temporal (margen de 2 segundos)
-              const dedupKey = sym + "-" + price + "-" + qty + "-" + side + "-" + Math.floor(time / 2000);
-              if (seenExecKeys.has(dedupKey)) return;
-              seenExecKeys.add(dedupKey);
-
-              allExecs.push({
-                id,
-                symbol: sym,
-                symbolDisplayName: sym,
-                side,
-                price,
-                qty,
-                time,
-                accountId: rawE.accountId || rawE.account,
-                accountName: rawE.accountName || rawE.account
-              });
-            }
-
-            // 1. Ejecuciones del gráfico activo
-            if (conn && conn._tvExecutions && Array.isArray(conn._tvExecutions)) {
-              conn._tvExecutions.forEach(addExec);
-            }
-            if (conn && conn._fills && Array.isArray(conn._fills)) {
-              conn._fills.forEach(addExec);
-            }
-            if (conn && conn._executions && Array.isArray(conn._executions)) {
-              conn._executions.forEach(addExec);
-            }
-
-            // 2. Órdenes ejecutadas multi-activo (NQ, MNQ, MGC, MES, etc.)
-            const rawOrders = (conn && conn._orders) ? conn._orders : (broker && broker._orders ? broker._orders : []);
-            if (Array.isArray(rawOrders)) {
-              for (let o of rawOrders) {
-                if (o && (o.status === 6 || o.status === 2 || o.filledQty > 0 || String(o.statusText).toLowerCase() === 'filled')) {
-                  addExec({
-                    id: 'ord-' + (o.id || o.orderId),
-                    symbol: o.symbol || o.symbolDisplayName,
-                    symbolDisplayName: o.symbolDisplayName || o.symbol,
-                    side: o.side,
-                    price: o.avgPrice || o.price,
-                    qty: o.filledQty || o.qty || 1,
-                    time: o.time || o.timestamp || Date.now(),
-                    accountId: o.accountId || o.account,
-                    accountName: o.accountName || o.account
-                  });
-                }
-              }
-            }
-
-            // 3. Filas del gestor de cuentas (tabla de ejecuciones del panel inferior)
-            if (conn && conn._accountManagerTablesData) {
-              for (let tableKey in conn._accountManagerTablesData) {
-                const tableData = conn._accountManagerTablesData[tableKey];
-                const rows = Array.isArray(tableData) ? tableData : (Array.isArray(tableData?.[0]) ? tableData[0] : []);
-                if (Array.isArray(rows)) {
-                  for (let r of rows) {
-                    if (r && (r.execId || (r.price && r.qty && r.symbol))) {
-                      addExec(r);
-                    }
-                  }
-                }
-              }
-            }
-
-            // FILTRADO ESTRICTO DE EJECUCIONES POR CUENTA:
-            const accIdStr = String(acc.id || "");
-            const finalNameStr = String(finalName || "");
-            const execs = allExecs.filter(e => {
-              if (accountsToScan.length === 1) return true;
-              const eAccId = String(e.accountId || e.account || "");
-              const eAccName = String(e.accountName || e.account || "");
-              if (eAccId && (eAccId === accIdStr || eAccId === finalNameStr)) return true;
-              if (eAccName && (eAccName === finalNameStr || eAccName === accIdStr)) return true;
-              return false;
-            });
-
-            const trades = pairExecutions(execs);
-
-            allAccounts.push({
-              accountId: finalName,
-              balance,
-              trades,
-              orders: []
-            });
-          } catch(e) {}
-        }
-
-        // Restaurar cuenta original
-        if (origAcc && conn && conn.setCurrentAccount) {
-          try { await conn.setCurrentAccount(origAcc); } catch(e) {}
-        }
-
-        return { accounts: allAccounts };
-      } catch(e) {
-        return { error: e.message };
-      }
-    })()`;
+    const timer = setTimeout(() => {
+      try { ws.close(); } catch {}
+      reject(new Error("Tiempo de espera agotado al leer TradingView Desktop"));
+    }, 60000);
 
     ws.onopen = () => {
-      ws.send(JSON.stringify({ id: 1, method: "Runtime.enable" }));
       ws.send(
         JSON.stringify({
-          id: 2,
+          id: 1,
           method: "Runtime.evaluate",
-          params: { expression: extractorScript, awaitPromise: true, returnByValue: true },
+          params: { expression: EXTRACTOR_SCRIPT, awaitPromise: true, returnByValue: true },
         })
       );
     };
-
     ws.onmessage = (event) => {
-      try {
-        const data = JSON.parse(event.data);
-        if (data.id === 2) {
-          ws.close();
-          const res = data.result?.result?.value;
-          if (!res) {
-            console.log("❌ Error");
-            return reject(new Error("Respuesta vacía de TradingView"));
-          }
-          if (res.error) {
-            console.log("❌ Error");
-            return reject(new Error(res.error));
-          }
-          console.log("✓ Correcto");
-          resolve(res);
-        }
-      } catch (err) {
-        ws.close();
-        reject(err);
-      }
+      let data;
+      try { data = JSON.parse(event.data); } catch { return; }
+      if (data.id !== 1) return;
+      clearTimeout(timer);
+      ws.close();
+      const res = data.result?.result?.value;
+      if (!res) return reject(new Error("Respuesta vacía de TradingView"));
+      if (res.error) return reject(new Error(res.error));
+      resolve(res);
     };
-
     ws.onerror = (err) => {
-      reject(new Error("Error en conexión WebSocket con TradingView: " + err.message));
+      clearTimeout(timer);
+      reject(new Error("Error en la conexión con TradingView: " + (err.message || "desconocido")));
     };
-
-    setTimeout(() => {
-      try { ws.close(); } catch {}
-      reject(new Error("Tiempo de espera agotado al leer TradingView Desktop"));
-    }, 30000);
   });
 }
 
 async function uploadToStateTrading(appUrl, token, tvData) {
-  process.stdout.write("[4/4] Subiendo órdenes a tu perfil en StateTrading... ");
-  const cleanUrl = appUrl.replace(/\/+$/, "");
-  const syncEndpoint = `${cleanUrl}/api/tradingview/sync`;
-
+  const syncEndpoint = `${appUrl.replace(/\/+$/, "")}/api/tradingview/sync`;
   const res = await fetch(syncEndpoint, {
     method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(tvData),
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ accounts: tvData.accounts }),
   });
-
-  const data = await res.json();
+  let data = {};
+  try { data = await res.json(); } catch {}
   if (!res.ok || data.error) {
-    console.log("❌ Error");
-    throw new Error(data.error || `Error HTTP ${res.status} al sincronizar`);
+    throw new Error(data.error || `Error HTTP ${res.status} al subir a StateTrading`);
   }
-
-  console.log("✓ ¡Éxito!");
   return data;
 }
 
+function printAccounts(tvData) {
+  for (const a of tvData.accounts || []) {
+    const syms = a.instruments?.length ? ` [${a.instruments.join(", ")}]` : "";
+    console.log(
+      `  · ${a.accountId}: $${Number(a.balance || 0).toLocaleString("es-ES")} · ${a.executions.length} ejecuciones hoy${syms}`
+    );
+  }
+  for (const w of tvData.warnings || []) console.log(`  ⚠ ${w}`);
+}
+
+async function syncOnce(config, verbose) {
+  const tvData = await extractTradingViewData();
+  if (verbose) {
+    console.log("Cuentas leídas en TradingView:");
+    printAccounts(tvData);
+  }
+  if (DRY_RUN) {
+    console.log("\n(--dry-run) No se ha subido nada. Datos que se enviarían:");
+    console.log(JSON.stringify(tvData.accounts, null, 2).slice(0, 4000));
+    return null;
+  }
+  // Se inicia sesión en cada ciclo: el token de Supabase caduca a la hora
+  const token = await authenticate(config.email, config.password);
+  return uploadToStateTrading(config.appUrl, token, tvData);
+}
+
 async function main() {
+  const config = await loadOrPromptConfig();
+  const intervalMin = Number(config.intervalMinutes) > 0 ? Number(config.intervalMinutes) : DEFAULT_INTERVAL_MINUTES;
+
   try {
-    const config = await loadOrPromptConfig();
-    const token = await authenticate(config.email, config.password);
-    const tvData = await extractTradingViewData();
-
-    console.log("\nCuentas detectadas en TradingView Desktop:");
-    if (tvData.accounts && Array.isArray(tvData.accounts)) {
-      for (const a of tvData.accounts) {
-        console.log(`  · ${a.accountId}: $${a.balance?.toLocaleString("es-ES")} (${a.trades?.length || 0} operaciones)`);
-      }
-    } else if (tvData.accountName) {
-      console.log(`  · ${tvData.accountName}: $${tvData.balance?.toLocaleString("es-ES")} (${tvData.trades?.length || 0} operaciones)`);
+    if (!DRY_RUN) {
+      process.stdout.write(`Comprobando acceso a StateTrading (${config.email})... `);
+      await authenticate(config.email, config.password);
+      console.log("✓");
     }
-    console.log("");
-
-    const result = await uploadToStateTrading(config.appUrl, token, tvData);
-
-    console.log("\n========================================================");
-    console.log(` ✓ ${result.message || "¡Sincronización completada con éxito!"}`);
-    if (result.cuentas && Array.isArray(result.cuentas)) {
-      for (const c of result.cuentas) {
-        console.log(`   - ${c}`);
-      }
-    }
-    console.log("========================================================");
-    console.log(" 💡 Sincronización continua activa (cada 1 hora).");
-    console.log("    Puedes MINIMIZAR esta ventana y seguir operando.");
-    console.log("    (Para detener el sincronizador, cierra esta ventana).");
-    console.log("========================================================\n");
-
-    // Bucle de sincronización periódica en segundo plano (cada 1 hora)
-    const SYNC_INTERVAL_MS = 60 * 60 * 1000;
-    while (true) {
-      await new Promise((r) => setTimeout(r, SYNC_INTERVAL_MS));
-      const now = new Date().toLocaleTimeString();
-      process.stdout.write(`[${now}] Sincronizando TradingView... `);
-      try {
-        const tvDataLoop = await extractTradingViewData();
-        await uploadToStateTrading(config.appUrl, token, tvDataLoop);
-        console.log("✓ Al día");
-      } catch (loopErr) {
-        console.log(`(Esperando gráfico: ${loopErr.message.split("\n")[0]})`);
-      }
+    const result = await syncOnce(config, true);
+    if (result) {
+      console.log(`\n✓ ${result.message}`);
+      for (const c of result.cuentas || []) console.log(`   - ${c}`);
     }
   } catch (err) {
     console.error("\n❌ ERROR:", err.message);
-    console.log("\nSi cambiaste de contraseña o de URL, puedes editar o borrar:");
-    console.log(CONFIG_FILE);
-    console.log("\nCerrando en 10 segundos...");
-    await new Promise((r) => setTimeout(r, 10000));
-    process.exit(1);
+    if (err.fatal) {
+      console.log("\nSi cambiaste de contraseña, borra este archivo y vuelve a abrir el sincronizador:");
+      console.log(CONFIG_FILE);
+      await new Promise((r) => setTimeout(r, 10000));
+      process.exit(1);
+    }
+    if (ONCE || DRY_RUN) process.exit(1);
+  }
+
+  if (ONCE || DRY_RUN) return;
+
+  console.log("\n========================================================");
+  console.log(` 💡 Sincronización automática cada ${intervalMin} minutos.`);
+  console.log("    Déjala abierta mientras operas (puedes minimizarla).");
+  console.log("    El broker solo da las operaciones de la sesión en curso.");
+  console.log("========================================================\n");
+
+  while (true) {
+    await new Promise((r) => setTimeout(r, intervalMin * 60 * 1000));
+    const now = new Date().toLocaleTimeString("es-ES");
+    try {
+      const result = await syncOnce(config, false);
+      console.log(`[${now}] ✓ ${result?.message || "Al día"}`);
+    } catch (loopErr) {
+      console.log(`[${now}] ⚠ ${loopErr.message.split("\n")[0]}`);
+    }
   }
 }
 

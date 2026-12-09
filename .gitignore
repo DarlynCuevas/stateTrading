@@ -43,3 +43,6 @@ next-env.d.ts
 # sync agent credentials
 .sync-config.json
 
+
+# datos locales de trading (cuentas, emails): no se publican
+/data/

@@ -2,6 +2,14 @@ import { NextResponse } from "next/server";
 import { createClient as createServerClient } from "@/lib/supabase/server";
 import { createClient as createSupabaseClient } from "@supabase/supabase-js";
 import { extractTradingViewDesktopData } from "@/lib/tradingview/desktop-reader";
+import { pairExecutions, getPointValue, type RawExecution } from "@/lib/execution-pairing";
+import {
+  getDefaultDrawdownMax,
+  inferAccountSize,
+  getTrailingLockLevel,
+  isTrailingDrawdown,
+} from "@/lib/account-rules";
+import { tradingDayKey, currentTradingDayKey } from "@/lib/trading-day";
 
 export async function POST(req: Request) {
   try {
@@ -58,11 +66,12 @@ export async function POST(req: Request) {
     await supabase.from("trading_accounts").delete().eq("user_id", user.id).eq("alias", "Cuenta (88)");
 
     // Soportar sincronización de múltiples cuentas simultáneas o de una cuenta individual
-    const accountsList = Array.isArray(body?.accounts) 
-      ? body.accounts 
+    const accountsList = Array.isArray(body?.accounts)
+      ? body.accounts
       : (Array.isArray(tvData?.accounts) ? tvData.accounts : [tvData]);
 
     let totalGuardadas = 0;
+    let totalAbiertas = 0;
     const cuentasProcesadas: string[] = [];
 
     for (const accData of accountsList) {
@@ -71,21 +80,15 @@ export async function POST(req: Request) {
       if (!accountId) continue;
       accountId = String(accountId).trim();
 
-      // Ignorar únicamente identificadores residuales de clearing house de Tradovate
-      if (accountId.startsWith("D724") || accountId === "Cuenta (88)") {
+      // Ignorar identificadores residuales de clearing de Tradovate y nombres genéricos
+      // (versiones antiguas del sincronizador creaban una cuenta "APEX" al no encontrar el nombre)
+      if (accountId.startsWith("D724") || accountId === "Cuenta (88)" || accountId === "APEX") {
         continue;
       }
 
-      const ultimosDos = accountId.slice(-2);
-      const esFondeada = accountId.toLowerCase().includes("paapex");
-      const alias = esFondeada 
-        ? `Fondeada 50k (${ultimosDos})` 
-        : `Evaluación 25k (${ultimosDos})`;
+      const balanceRecibido = Number(accData.balance) > 0 ? Number(accData.balance) : 0;
 
-      const saldoInicial = esFondeada ? 50000 : 25000;
-      const saldoActual = accData.balance && accData.balance > 0 ? accData.balance : saldoInicial;
-
-      // Obtener cuenta existente para preservar nivel de liquidación y drawdown
+      // Cuenta existente: se conservan su tamaño, alias y nivel de liquidación
       const { data: existingAcc } = await supabase
         .from("trading_accounts")
         .select("*")
@@ -93,101 +96,130 @@ export async function POST(req: Request) {
         .eq("user_id", user.id)
         .maybeSingle();
 
-      // Drawdown máximo por defecto: 1000 en evaluación 25k (o 2500 en fondeada 50k)
-      const defaultDrawdownMax = esFondeada ? 2500 : 1000;
-      const maxDd = existingAcc?.drawdown_max != null 
-        ? Number(existingAcc.drawdown_max) 
-        : defaultDrawdownMax;
+      const esFondeada = /^PA/i.test(accountId) || existingAcc?.tipo === "fondeada";
+      const saldoInicial = existingAcc?.saldo_inicial != null
+        ? Number(existingAcc.saldo_inicial)
+        : inferAccountSize(balanceRecibido);
+      const saldoActual = balanceRecibido || Number(existingAcc?.saldo_actual) || saldoInicial;
 
-      // Nivel de liquidación y colchón de drawdown
-      const nivelLiq = existingAcc?.nivel_liquidacion != null 
-        ? Number(existingAcc.nivel_liquidacion)
-        : (saldoInicial - maxDd);
+      // Operaciones: el sincronizador nuevo envía ejecuciones crudas y se emparejan aquí;
+      // las versiones antiguas envían "trades" ya emparejados.
+      const traeEjecuciones = Array.isArray(accData.executions);
+      let trades: any[] = [];
+      if (traeEjecuciones) {
+        const paired = pairExecutions(accData.executions as RawExecution[], `TV-${accountId}`);
+        trades = paired.trades;
+        totalAbiertas += paired.open.length;
+      } else if (Array.isArray(accData.trades)) {
+        trades = accData.trades;
+      }
+
+      // PnL cerrado de la sesión en curso (00:00–23:00 Madrid). El broker da todas las ejecuciones
+      // de la sesión, así que con el sincronizador nuevo este número es completo.
+      const hoy = currentTradingDayKey();
+      const pnlHoy = traeEjecuciones
+        ? Number(
+            trades
+              .filter((t) => tradingDayKey(t.closeTime || t.openTime) === hoy)
+              .reduce((sum, t) => sum + (Number(t.netPnl) || 0), 0)
+              .toFixed(2)
+          )
+        : null;
+
+      // Drawdown según el tamaño: 25k → 1000, 50k → 2000
+      const maxDd = getDefaultDrawdownMax(saldoInicial);
+      // El nivel guardado se respeta si es más alto, pero nunca queda por debajo de inicial − drawdown
+      // (corrige cuentas creadas con la regla antigua de 1500)
+      let nivelLiq = Math.max(
+        saldoInicial - maxDd,
+        existingAcc?.nivel_liquidacion != null ? Number(existingAcc.nivel_liquidacion) : -Infinity
+      );
+      // Trailing EOD: saldo de cierre de la sesión anterior = saldo actual − PnL cerrado de hoy.
+      // El nivel sube a (cierre − drawdown) si es mayor, nunca baja y se detiene en el tope.
+      // Durante la sesión no se mueve, porque el cierre anterior no cambia al operar hoy.
+      const drawdownTipo = existingAcc?.drawdown_tipo || "trailing_eod";
+      if (isTrailingDrawdown(drawdownTipo) && pnlHoy !== null && balanceRecibido > 0) {
+        const cierreAnterior = saldoActual - pnlHoy;
+        const objetivo = Math.min(cierreAnterior - maxDd, getTrailingLockLevel(saldoInicial));
+        nivelLiq = Math.max(nivelLiq, Number(objetivo.toFixed(2)));
+      }
       const distanciaDd = Number((saldoActual - nivelLiq).toFixed(2));
 
-      // Auto-detección de cuenta quemada por violación de Drawdown (distancia <= 0, o caída de 1000€ en 25k)
-      const drawdownBreached = distanciaDd <= 0 || (saldoActual <= nivelLiq) || ((saldoInicial - saldoActual) >= maxDd);
-      const isActiva = existingAcc?.activa === false 
-        ? false 
-        : (drawdownBreached ? false : (existingAcc?.activa ?? true));
+      const ultimosDos = accountId.slice(-2);
+      const tamanoK = `${Math.round(saldoInicial / 1000)}k`;
+      const alias = esFondeada ? `Fondeada ${tamanoK} (${ultimosDos})` : `Evaluación ${tamanoK} (${ultimosDos})`;
 
-      // Asegurar la cuenta en Supabase con saldo y distancia de drawdown actualizados
-      // IMPORTANTE: No incluir 'estado' ya que la columna no existe en el esquema Postgres de trading_accounts.
+      // Cuenta quemada si perfora el nivel de liquidación o pierde el drawdown máximo
+      const drawdownBreached = distanciaDd <= 0 || (saldoInicial - saldoActual) >= maxDd;
+      const isActiva = existingAcc?.activa === false ? false : !drawdownBreached;
+
       const { error: accErr } = await supabase.from("trading_accounts").upsert({
         id: accountId,
         user_id: user.id,
         alias: existingAcc?.alias || alias,
-        broker: existingAcc?.broker || "Apex / Tradovate",
+        broker: existingAcc?.broker || "Tradovate",
         tipo: esFondeada ? "fondeada" : "evaluacion",
         tamano: saldoInicial,
         saldo_inicial: saldoInicial,
         saldo_actual: saldoActual,
         nivel_liquidacion: nivelLiq,
         distancia_drawdown: distanciaDd,
-        drawdown_tipo: existingAcc?.drawdown_tipo || "trailing",
-        drawdown_max: existingAcc?.drawdown_max || (esFondeada ? 2500 : 1500),
+        drawdown_tipo: drawdownTipo,
+        ...(pnlHoy !== null ? { pnl_dia: pnlHoy } : {}),
+        drawdown_max: maxDd,
         activa: isActiva,
         updated_at: new Date().toISOString(),
       });
 
       if (accErr) {
         console.error(`[Error upserting account ${accountId}]:`, accErr);
+        return NextResponse.json(
+          { error: `No se pudo guardar la cuenta ${accountId}: ${accErr.message}` },
+          { status: 500 }
+        );
       }
 
-      cuentasProcesadas.push(`${alias}: $${saldoActual.toLocaleString("es-ES")}`);
-
-      // 3. Guardar las operaciones en Supabase
-      if (accData.trades && Array.isArray(accData.trades) && accData.trades.length > 0) {
-        for (const t of accData.trades) {
-          const { error: tErr } = await supabase.from("trades").upsert({
-            id: t.id,
-            account_id: accountId,
-            user_id: user.id,
-            real: true,
-            symbol: t.symbol,
-            type: t.type,
-            open_time: t.openTime,
-            close_time: t.closeTime,
-            entry_price: t.entryPrice,
-            exit_price: t.exitPrice,
-            quantity: t.quantity,
-            pnl: t.pnl,
-            commission: t.commission,
-            net_pnl: t.netPnl,
-            resultado: t.resultado,
-          });
-          if (tErr) {
-            console.error(`[Trade Upsert Error for ${t.id}]:`, tErr);
-          }
-          totalGuardadas++;
+      // 3. Guardar las operaciones
+      if (trades.length > 0) {
+        const rows = trades.map((t) => ({
+          id: t.id,
+          account_id: accountId,
+          user_id: user.id,
+          real: true,
+          symbol: t.symbol,
+          type: t.type,
+          open_time: t.openTime,
+          close_time: t.closeTime,
+          entry_price: t.entryPrice,
+          exit_price: t.exitPrice,
+          quantity: t.quantity,
+          pnl: t.pnl,
+          commission: t.commission,
+          net_pnl: t.netPnl,
+          valor_punto: getPointValue(t.symbol),
+          resultado: t.resultado,
+        }));
+        // Upsert en bloque: solo toca columnas del broker, nunca el journaling (setup, errores, lección…)
+        const { error: tErr } = await supabase.from("trades").upsert(rows, { onConflict: "id,user_id" });
+        if (tErr) {
+          console.error(`[Trade upsert error ${accountId}]:`, tErr);
+          return NextResponse.json(
+            { error: `No se pudieron guardar las operaciones de ${accountId}: ${tErr.message}` },
+            { status: 500 }
+          );
         }
-      } else if (accData.orders && Array.isArray(accData.orders)) {
-        for (const order of accData.orders) {
-          await supabase.from("trades").upsert({
-            id: `TV-${order.id}`,
-            account_id: accountId,
-            user_id: user.id,
-            real: true,
-            symbol: order.symbol,
-            type: order.side,
-            open_time: order.time,
-            entry_price: order.price,
-            exit_price: order.price,
-            quantity: order.qty,
-            sl: order.stopLoss,
-            tp: order.takeProfit,
-            net_pnl: 0,
-            pnl: 0,
-            resultado: order.status === 2 || order.status === 6 ? "EJECUTADA" : "CANCELADA/PENDIENTE",
-          });
-          totalGuardadas++;
-        }
+        totalGuardadas += rows.length;
       }
+
+      cuentasProcesadas.push(
+        `${existingAcc?.alias || alias}: $${saldoActual.toLocaleString("es-ES")} · ${trades.length} operaciones`
+      );
     }
 
     return NextResponse.json({
       success: true,
-      message: `¡Sincronización multi-cuenta exitosa! ${totalGuardadas} operaciones registradas en ${cuentasProcesadas.length} cuentas.`,
+      message: `Sincronización correcta: ${totalGuardadas} operaciones en ${cuentasProcesadas.length} cuentas` +
+        (totalAbiertas > 0 ? ` (${totalAbiertas} posición abierta, se guardará al cerrarse)` : "") + ".",
       ordersCount: totalGuardadas,
       cuentas: cuentasProcesadas,
     });

@@ -1,6 +1,5 @@
 import { createClient } from "@/lib/supabase/client";
-import { Account, Operation } from "./operations";
-import { getAuditData as getLocalAuditData } from "./operations";
+import { Account, Operation, getAuditData as emptyAuditData } from "./operations";
 
 export interface UserProfile {
   id: string;
@@ -34,7 +33,7 @@ export async function getTeamMembers(): Promise<UserProfile[]> {
 
 /**
  * Carga las cuentas y operaciones de un usuario específico desde Supabase.
- * Si no se pasa userId o no hay datos remotos, recurre a los datos locales.
+ * Si hay un error devuelve datos vacíos (los datos solo viven en Supabase).
  */
 export async function loadUserDataFromSupabase(userId?: string) {
   try {
@@ -134,116 +133,7 @@ export async function loadUserDataFromSupabase(userId?: string) {
     return { accounts, operations, accountIds, byAccount, accountMap };
   } catch (err) {
     console.error("[StateTrading] Error cargando datos desde Supabase:", err);
-    return getLocalAuditData();
-  }
-}
-
-/**
- * Sincroniza tus cuentas y trades locales de trading-state.json hacia Supabase
- * vinculados al usuario logueado actualmente.
- */
-export async function syncLocalStateToSupabase(): Promise<{ success: boolean; message: string }> {
-  try {
-    const supabase = createClient();
-    const { data: { user } } = await supabase.auth.getUser();
-
-    if (!user) {
-      return { success: false, message: "No hay sesión activa de usuario" };
-    }
-
-    const localData = getLocalAuditData();
-    const userEmail = user.email?.trim().toLowerCase();
-
-    // 1. Asegurar perfil del usuario actual
-    await supabase.from("profiles").upsert({
-      id: user.id,
-      nombre: user.user_metadata?.nombre || user.email?.split("@")[0] || "Trader",
-      email: user.email,
-    });
-
-    // 2. Filtrar ESTRICTAMENTE solo las cuentas que le pertenecen a este usuario logueado
-    // REGLA: Si la cuenta no tiene usuarioEmail o no coincide con user.email, SE IGNORA.
-    const cuentasDelUsuario = localData.accounts.filter(
-      (c) => c.usuarioEmail && c.usuarioEmail === userEmail
-    );
-
-    const idsCuentasUsuario = new Set(cuentasDelUsuario.map((c) => c.id));
-
-    // Obtener cuentas existentes en Supabase para no sobreescribir el saldo real en vivo
-    const { data: existingAccounts } = await supabase
-      .from("trading_accounts")
-      .select("id, saldo_actual, nivel_liquidacion, distancia_drawdown")
-      .eq("user_id", user.id);
-
-    const existingMap = new Map((existingAccounts || []).map((a: any) => [a.id, a]));
-
-    // Subir Cuentas del usuario (preservando el saldo en vivo si ya existen)
-    for (const cuenta of cuentasDelUsuario) {
-      const existing = existingMap.get(cuenta.id);
-      const saldoActual = existing?.saldo_actual != null ? existing.saldo_actual : cuenta.balance;
-      const nivelLiq = existing?.nivel_liquidacion != null ? existing.nivel_liquidacion : cuenta.nivelLiquidacion;
-      const distanciaDd = existing?.distancia_drawdown != null ? existing.distancia_drawdown : cuenta.distanciaDrawdown;
-
-      await supabase.from("trading_accounts").upsert({
-        id: cuenta.id,
-        user_id: user.id,
-        alias: cuenta.nombre,
-        broker: cuenta.broker,
-        tipo: cuenta.tipo,
-        saldo_inicial: cuenta.balanceInicial,
-        saldo_actual: saldoActual,
-        nivel_liquidacion: nivelLiq,
-        distancia_drawdown: distanciaDd,
-        pnl_dia: cuenta.pnlDia,
-        drawdown_tipo: cuenta.reglas?.drawdownTipo,
-        drawdown_max: cuenta.reglas?.drawdownMax,
-        activa: cuenta.activa,
-        updated_at: new Date().toISOString(),
-      });
-    }
-
-    // 3. Subir Trades: solo los que pertenezcan a las cuentas de este usuario
-    const tradesDelUsuario = localData.operations.filter(
-      (op) => op.cuentaId && idsCuentasUsuario.has(op.cuentaId)
-    );
-
-    for (const op of tradesDelUsuario) {
-      await supabase.from("trades").upsert({
-        id: op.id,
-        account_id: op.cuentaId,
-        user_id: user.id,
-        real: op.real,
-        symbol: op.symbol,
-        type: op.type,
-        open_time: op.openTime,
-        close_time: op.closeTime,
-        entry_price: op.entryPrice,
-        exit_price: op.exitPrice,
-        quantity: op.quantity,
-        pnl: op.pnl,
-        commission: op.commission,
-        net_pnl: op.netPnl,
-        sl: op.plan?.sl,
-        tp: op.plan?.tp,
-        valor_punto: op.plan?.valorPunto,
-        riesgo_usd: op.plan?.riesgoUsd,
-        r_multiple: op.rMultiple,
-        resultado: op.resultado,
-        sesion: op.sesion,
-        setup: op.setup,
-        auditor: op.auditor,
-        errores: op.errores,
-        aciertos: op.aciertos,
-        leccion: op.leccion,
-        captura: op.captura,
-      });
-    }
-
-    const mensaje = `Sincronizadas ${cuentasDelUsuario.length} cuentas y ${tradesDelUsuario.length} trades para ${user.email}`;
-    return { success: true, message: mensaje };
-  } catch (err: any) {
-    console.error("[StateTrading] Error al sincronizar con Supabase:", err);
-    return { success: false, message: err?.message || "Error al sincronizar" };
+    return emptyAuditData();
   }
 }
 
@@ -254,41 +144,22 @@ export async function updateAccountStatus(
   accountId: string,
   userId: string,
   status: "activa" | "quemada" | "cancelada" | "superada",
-  motivo?: string
+  _motivo?: string
 ) {
+  // La tabla trading_accounts solo tiene la columna "activa": quemada, cancelada y superada
+  // se guardan como cuenta inactiva (activa = false).
   const supabase = createClient();
-  const isActiva = status === "activa";
-  const now = new Date().toISOString();
+  const { error } = await supabase
+    .from("trading_accounts")
+    .update({ activa: status === "activa", updated_at: new Date().toISOString() })
+    .eq("id", accountId)
+    .eq("user_id", userId);
 
-  try {
-    const { error } = await supabase
-      .from("trading_accounts")
-      .update({
-        activa: isActiva,
-        estado: status,
-        fecha_baja: isActiva ? null : now,
-        motivo_baja: motivo || null,
-        updated_at: now,
-      })
-      .eq("id", accountId)
-      .eq("user_id", userId);
-
-    if (error) {
-      // Fallback si las columnas adicionales no existen en el esquema
-      await supabase
-        .from("trading_accounts")
-        .update({
-          activa: isActiva,
-          updated_at: now,
-        })
-        .eq("id", accountId)
-        .eq("user_id", userId);
-    }
-    return { success: true };
-  } catch (err: any) {
-    console.error("[StateTrading] Error al cambiar estado de cuenta:", err);
-    return { success: false, error: err.message };
+  if (error) {
+    console.error("[StateTrading] Error al cambiar estado de cuenta:", error);
+    return { success: false, error: error.message };
   }
+  return { success: true };
 }
 
 /**

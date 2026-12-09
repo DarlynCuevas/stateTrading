@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import { ParsedTrade } from "@/lib/types";
+import { madridParts, tradingDayKey, weekdayOfDayKey } from "@/lib/trading-day";
 import {
   TrendingUp,
   TrendingDown,
@@ -112,8 +113,10 @@ interface SessionStats {
  * Determina la sesión operativa (Horario España - CET/CEST) para un trade
  */
 function getSessionForDate(date: Date): { id: string; name: string } {
-  const h = date.getHours();
-  const m = date.getMinutes();
+  // Siempre en hora de Madrid, aunque el navegador esté en otra zona
+  const mp = madridParts(date);
+  const h = mp?.hour ?? 0;
+  const m = mp?.minute ?? 0;
   const mins = h * 60 + m; // Minutos transcurridos desde medianoche
 
   // 00:00 a 08:00 -> Asia (0 a 480 min)
@@ -198,14 +201,12 @@ export function SweetSpotHeatmap({ trades }: SweetSpotHeatmapProps) {
       const date = new Date(t.openTime);
       if (isNaN(date.getTime())) return;
 
-      let day = date.getDay(); // 0=Dom, 1=Lun..5=Vie, 6=Sab
-      const hours = date.getHours();
-      const minutes = date.getMinutes();
-
-      // Si la operación fue domingo por la noche (apertura semanal de Asia en CME), se asigna al Lunes
-      if (day === 0 && hours >= 22) {
-        day = 1;
-      }
+      // Día de trading de futuros (la apertura del domingo noche ya cuenta como lunes) y hora de Madrid
+      const day = weekdayOfDayKey(tradingDayKey(date)); // 0=Dom, 1=Lun..5=Vie, 6=Sab
+      const mp = madridParts(date);
+      if (!mp) return;
+      const hours = mp.hour;
+      const minutes = mp.minute;
       if (day < 1 || day > 5) return;
 
       // Redondear a la franja de media hora más cercana
