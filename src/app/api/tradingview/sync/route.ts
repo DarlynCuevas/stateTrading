@@ -6,6 +6,7 @@ import { pairExecutions, getPointValue, type RawExecution } from "@/lib/executio
 import {
   getDefaultDrawdownMax,
   inferAccountSize,
+  detectPropFirm,
   getTrailingLockLevel,
   isTrailingDrawdown,
 } from "@/lib/account-rules";
@@ -157,7 +158,7 @@ export async function POST(req: Request) {
         id: accountId,
         user_id: user.id,
         alias: existingAcc?.alias || alias,
-        broker: existingAcc?.broker || "Tradovate",
+        broker: existingAcc?.broker || (detectPropFirm(accountId) ? `${detectPropFirm(accountId)} / Tradovate` : "Tradovate"),
         tipo: esFondeada ? "fondeada" : "evaluacion",
         tamano: saldoInicial,
         saldo_inicial: saldoInicial,

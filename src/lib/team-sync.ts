@@ -1,5 +1,6 @@
 import { createClient } from "@/lib/supabase/client";
 import { Account, Operation, getAuditData as emptyAuditData } from "./operations";
+import { accountDisplayName, detectPropFirm } from "./account-rules";
 
 export interface UserProfile {
   id: string;
@@ -70,9 +71,10 @@ export async function loadUserDataFromSupabase(userId?: string) {
     // Normalizar Cuentas
     const accounts: Account[] = cuentasValidas.map((a: any) => ({
       id: a.id,
-      nombre: a.alias || a.id,
-      alias: a.alias,
-      broker: a.broker || "Apex",
+      // Nombre con la empresa delante para distinguir, p. ej., "Apex · Fondeada 50k (02)" de "Lucid · Evaluación 25k (02)"
+      nombre: accountDisplayName(a.id, a.alias, a.broker),
+      alias: accountDisplayName(a.id, a.alias, a.broker),
+      broker: a.broker || detectPropFirm(a.id) || "Tradovate",
       tipo: a.tipo || "fondeo",
       balance: Number(a.saldo_actual),
       balanceInicial: Number(a.saldo_inicial),

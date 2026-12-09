@@ -55,3 +55,23 @@ export function isTrailingDrawdown(drawdownTipo?: string | null): boolean {
   const t = String(drawdownTipo || "trailing").toLowerCase();
   return !t.startsWith("estat") && !t.startsWith("static");
 }
+
+/**
+ * Empresa de fondeo deducida del id de la cuenta (o del broker guardado).
+ * APEX… / PAAPEX… → Apex · LF… (LFE = LucidFlex evaluación) → Lucid.
+ */
+export function detectPropFirm(accountId: string, broker?: string | null): string | null {
+  const id = String(accountId || "").toUpperCase();
+  const b = String(broker || "").toLowerCase();
+  if (id.startsWith("APEX") || id.startsWith("PAAPEX") || b.includes("apex")) return "Apex";
+  if (id.startsWith("LF") || b.includes("lucid")) return "Lucid";
+  return null;
+}
+
+/** Nombre para mostrar con la empresa delante: "Lucid · Evaluación 25k (02)". */
+export function accountDisplayName(accountId: string, alias?: string | null, broker?: string | null): string {
+  const base = (alias || accountId).trim();
+  const firm = detectPropFirm(accountId, broker);
+  if (!firm || base.toLowerCase().startsWith(firm.toLowerCase())) return base;
+  return `${firm} · ${base}`;
+}
