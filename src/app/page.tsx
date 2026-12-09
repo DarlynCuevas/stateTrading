@@ -58,6 +58,8 @@ import { PreMarketRoutine } from "@/components/pre-market-routine";
 import { SweetSpotHeatmap } from "@/components/sweet-spot-heatmap";
 import { ExpensesManager } from "@/components/expenses-manager";
 import { NewsSection } from "@/components/news-section";
+import { TradingPlanPanel } from "@/components/trading-plan";
+import { TradingPlan, loadPlans, findPlanForAccount, operationInPlan } from "@/lib/plans";
 
 // ─── Convierte una Operation del JSON a ParsedTrade para los gráficos/stats ───
 function operationToParsedTrade(op: Operation): ParsedTrade {
@@ -240,6 +242,16 @@ export default function Home() {
   });
   const [isLoadingData, setIsLoadingData] = React.useState(true);
 
+  // ─── Planes de trading ────────────────────────────────────────────
+  const [plans, setPlans] = React.useState<TradingPlan[]>([]);
+  const [plansTableMissing, setPlansTableMissing] = React.useState(false);
+  const reloadPlans = React.useCallback(async (targetUserId?: string) => {
+    if (!targetUserId) return;
+    const res = await loadPlans(targetUserId);
+    setPlans(res.plans);
+    setPlansTableMissing(res.tableMissing);
+  }, []);
+
   // Al abrir la app y detectar usuario logueado:
   // 1. Sincroniza automáticamente el archivo JSON a Supabase
   // 2. Carga los datos finales leyendo DIRECTAMENTE desde Supabase
@@ -261,6 +273,7 @@ export default function Home() {
         if (!cancelled) {
           setAuditData(dbData);
         }
+        if (!cancelled) await reloadPlans(targetUserId);
       } catch (err) {
         console.error("Error al sincronizar y cargar desde Supabase:", err);
       } finally {
@@ -273,7 +286,7 @@ export default function Home() {
     return () => {
       cancelled = true;
     };
-  }, [user, selectedTraderId]);
+  }, [user, selectedTraderId, reloadPlans]);
 
   // ─── Cuenta seleccionada (por defecto "active" = solo cuentas vivas) ──
   const [selectedAccount, setSelectedAccount] = React.useState<string>("active");
@@ -339,8 +352,20 @@ export default function Home() {
 
   // ─── Convertir a ParsedTrade para gráficos / KPIs ─────────────────
   const parsedTrades: ParsedTrade[] = React.useMemo(
-    () => filteredOps.map(operationToParsedTrade),
-    [filteredOps],
+    () =>
+      filteredOps.map((op) => {
+        const trade = operationToParsedTrade(op);
+        const found = findPlanForAccount(plans, op.cuentaId);
+        if (found && operationInPlan(op, found.assignment)) {
+          const riesgo = trade.riesgoUsd || found.plan.riesgoPorOperacion;
+          trade.riesgoUsd = riesgo;
+          if (trade.rMultiple == null && riesgo > 0) {
+            trade.rMultiple = Math.round((trade.netPnl / riesgo) * 100) / 100;
+          }
+        }
+        return trade;
+      }),
+    [filteredOps, plans],
   );
 
   // ─── Balance inicial configurable ─────────────────────────────────
@@ -997,6 +1022,20 @@ export default function Home() {
                 </div>
               )}
 
+              {/* Plan de trading (contador de la muestra, balas y objetivo) */}
+              <TradingPlanPanel
+                  plans={plans}
+                  tableMissing={plansTableMissing}
+                  accounts={activeAccounts}
+                  allAccounts={auditData.accounts}
+                  operations={auditData.operations}
+                  userId={selectedTraderId === "me" ? user.id : selectedTraderId}
+                  readOnly={isReadOnly}
+                  onPlansChanged={() => reloadPlans(selectedTraderId === "me" ? user.id : selectedTraderId)}
+                  compact
+                  onOpenFull={() => setActiveTab("guardian")}
+              />
+
               {/* KPI Cards */}
               <section className="space-y-3">
                 <div className="flex items-center justify-between">
@@ -1196,6 +1235,17 @@ export default function Home() {
                   Volver a Dashboard
                 </button>
               </div>
+
+              <TradingPlanPanel
+                  plans={plans}
+                  tableMissing={plansTableMissing}
+                  accounts={activeAccounts}
+                  allAccounts={auditData.accounts}
+                  operations={auditData.operations}
+                  userId={selectedTraderId === "me" ? user.id : selectedTraderId}
+                  readOnly={isReadOnly}
+                  onPlansChanged={() => reloadPlans(selectedTraderId === "me" ? user.id : selectedTraderId)}
+              />
 
               <PropFirmGuardian
                 accounts={activeAccounts}
