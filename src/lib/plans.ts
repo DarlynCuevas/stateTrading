@@ -1,13 +1,26 @@
 import { createClient } from "@/lib/supabase/client";
 import type { Account, Operation } from "./operations";
 import { tradingDayKey } from "./trading-day";
+import { detectPropFirm, getDefaultDrawdownMax, getTrailingLockLevel } from "./account-rules";
 
 // ─── Tipos ──────────────────────────────────────────────────────────────────
+
+/**
+ * Fases del plan:
+ *  1 = evaluación: objetivo de la prueba + consistencia.
+ *  2 = cuenta fondeada: crear la safezone (saldo inicial + drawdown + 100; 25k → 26.100 $),
+ *      el punto en el que el drawdown trailing se bloquea en saldo inicial + 100.
+ */
+export type PlanPhase = 1 | 2;
 
 export interface PlanAssignment {
   accountId: string;
   desde: string; // día de trading AAAA-MM-DD desde el que cuenta el plan
+  fase?: PlanPhase; // sin valor = 1 (asignaciones anteriores a las fases)
+  vieneDe?: string; // fase 2: cuenta de evaluación de la que viene
 }
+
+export const assignmentPhase = (a: PlanAssignment): PlanPhase => (a.fase === 2 ? 2 : 1);
 
 export interface TradingPlan {
   id: string;
@@ -184,6 +197,18 @@ export interface PlanProgress {
     ok: boolean;
     beneficioNecesario: number; // beneficio total para que el mejor día quede dentro del límite
   } | null;
+  fase: PlanPhase;
+  /** Fase 1: objetivo alcanzado y consistencia dentro del límite (si el plan la tiene). */
+  faseSuperada: boolean;
+  /** Fase 2: progreso hacia la safezone. */
+  safezone: {
+    nivel: number; // saldo que hay que alcanzar (25k → 26.100)
+    bloqueo: number; // nivel de liquidación fijo una vez creada (25k → 25.100)
+    restanteUsd: number;
+    restanteR: number;
+    pct: number;
+    creada: boolean;
+  } | null;
 }
 
 const r2 = (n: number) => Math.round(n * 100) / 100;
@@ -249,7 +274,9 @@ export function computePlanProgress(
 
   // Objetivo: beneficio de la cuenta completa (es lo que mira la firma)
   const beneficioCuenta = account ? r2(balance - (account.balanceInicial ?? balance)) : 0;
-  const objetivo = plan.objetivoUsd
+  const fase = assignmentPhase(assignment);
+  // El objetivo y la consistencia son reglas de la evaluación: en la fondeada manda la safezone
+  const objetivo = fase === 1 && plan.objetivoUsd
     ? {
         usd: plan.objetivoUsd,
         r: r2(plan.objetivoUsd / riesgo),
@@ -263,7 +290,7 @@ export function computePlanProgress(
 
   // Consistencia (fórmula oficial de Lucid): mayor beneficio de un día ÷ beneficio de la cuenta
   let consistencia: PlanProgress["consistencia"] = null;
-  if (plan.consistenciaPct) {
+  if (fase === 1 && plan.consistenciaPct) {
     const diario = new Map<string, number>();
     operations
       .filter((op) => op.cuentaId === assignment.accountId)
@@ -282,7 +309,33 @@ export function computePlanProgress(
     };
   }
 
+  // Safezone (fase 2): saldo inicial + drawdown + 100. Al cerrar una sesión por encima,
+  // el nivel de liquidación queda fijo en saldo inicial + 100 (LucidFlex y Apex).
+  let safezone: PlanProgress["safezone"] = null;
+  if (fase === 2 && account) {
+    const inicial = account.balanceInicial ?? balance;
+    const dd = account.reglas?.drawdownMax || getDefaultDrawdownMax(inicial);
+    const bloqueo = getTrailingLockLevel(inicial);
+    const nivel = r2(bloqueo + dd);
+    const creada = balance >= nivel || (account.nivelLiquidacion ?? 0) >= bloqueo;
+    const restanteUsd = creada ? 0 : r2(Math.max(0, nivel - balance));
+    safezone = {
+      nivel,
+      bloqueo,
+      restanteUsd,
+      restanteR: riesgo > 0 ? r2(restanteUsd / riesgo) : 0,
+      pct: creada ? 100 : Math.max(0, Math.min(100, ((balance - inicial) / (nivel - inicial)) * 100)),
+      creada,
+    };
+  }
+
+  const faseSuperada =
+    fase === 1 && !!objetivo?.alcanzado && (consistencia === null || consistencia.ok);
+
   return {
+    fase,
+    faseSuperada,
+    safezone,
     operaciones: filas,
     total: filas.length,
     muestra: plan.muestraOperaciones,
@@ -306,4 +359,56 @@ export function computePlanProgress(
     objetivo,
     consistencia,
   };
+}
+
+// ─── Paso de fase 1 a fase 2 ────────────────────────────────────────────────
+
+export interface Phase2Offer {
+  plan: TradingPlan;
+  desde: Account; // evaluación superada
+  hacia: Account; // cuenta fondeada candidata
+}
+
+/**
+ * Cuentas fondeadas nuevas que pueden continuar un plan en fase 2: misma empresa y tamaño que una
+ * evaluación con la fase 1 superada, activas y sin plan. Al aprobar, Lucid y Apex dan una cuenta nueva
+ * (otro número), así que el paso lo confirma el usuario con un clic.
+ */
+export function findPhase2Offers(
+  plans: TradingPlan[],
+  accounts: Account[],
+  operations: Operation[]
+): Phase2Offer[] {
+  const byId = new Map(accounts.map((a) => [a.id, a]));
+  const enPlan = new Set(plans.flatMap((p) => p.asignaciones.map((a) => a.accountId)));
+  const yaContinuadas = new Set(plans.flatMap((p) => p.asignaciones.map((a) => a.vieneDe).filter(Boolean)));
+  const usadas = new Set<string>();
+  const offers: Phase2Offer[] = [];
+
+  for (const plan of plans) {
+    for (const a of plan.asignaciones) {
+      if (assignmentPhase(a) !== 1 || yaContinuadas.has(a.accountId)) continue;
+      const evalAcc = byId.get(a.accountId);
+      if (!evalAcc) continue;
+      if (!computePlanProgress(plan, a, evalAcc, operations).faseSuperada) continue;
+      const firma = detectPropFirm(evalAcc.id, evalAcc.broker);
+      const candidata = accounts.find(
+        (c) =>
+          c.id !== evalAcc.id &&
+          c.activa !== false &&
+          !enPlan.has(c.id) &&
+          !usadas.has(c.id) &&
+          !/-R\d+$/.test(c.id) && // cuentas archivadas por reset
+          detectPropFirm(c.id, c.broker) === firma &&
+          c.balanceInicial === evalAcc.balanceInicial &&
+          // Otra evaluación (LFE… en Lucid, APEX… en Apex) no es la fondeada
+          (c.tipo === "fondeada" || !/^(LFE|APEX)/i.test(c.id))
+      );
+      if (candidata) {
+        usadas.add(candidata.id);
+        offers.push({ plan, desde: evalAcc, hacia: candidata });
+      }
+    }
+  }
+  return offers;
 }

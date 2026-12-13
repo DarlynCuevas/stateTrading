@@ -10,6 +10,9 @@ import {
   computePlanProgress,
   savePlan,
   deletePlan,
+  assignmentPhase,
+  findPhase2Offers,
+  Phase2Offer,
 } from "@/lib/plans";
 import { currentTradingDayKey } from "@/lib/trading-day";
 import {
@@ -24,6 +27,8 @@ import {
   Scale,
   ListChecks,
   Database,
+  ShieldCheck,
+  ArrowRight,
 } from "lucide-react";
 
 // ─── Formato ────────────────────────────────────────────────────────────────
@@ -61,8 +66,17 @@ function PlanProgressCard({
             <Crosshair className="h-5 w-5" />
           </div>
           <div>
-            <div className="text-sm font-bold text-slate-900 dark:text-slate-100">
+            <div className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2 flex-wrap">
               {plan.nombre} · {account?.nombre || account?.alias || "Cuenta"}
+              <span
+                className={`px-1.5 py-0.5 rounded-md text-[10px] font-bold ${
+                  p.fase === 2
+                    ? "bg-sky-500/15 text-sky-600 dark:text-sky-400"
+                    : "bg-indigo-500/15 text-indigo-600 dark:text-indigo-400"
+                }`}
+              >
+                {p.fase === 2 ? "Fase 2 · Safezone" : "Fase 1 · Evaluación"}
+              </span>
             </div>
             <div className="text-[11px] text-slate-500 dark:text-slate-400">
               1 R = {usd(plan.riesgoPorOperacion)} (margen +{usd(plan.toleranciaUsd)}) · muestra de {plan.muestraOperaciones} operaciones
@@ -126,7 +140,18 @@ function PlanProgressCard({
           <Sub>colchón {usd(p.colchon)} · pérdidas de 1 R que aguantas</Sub>
         </Stat>
 
-        {p.objetivo ? (
+        {p.safezone ? (
+          <Stat label="Safezone">
+            <span className={p.safezone.creada ? "text-emerald-500" : "text-slate-900 dark:text-slate-100"}>
+              {p.safezone.pct.toFixed(0)}%
+            </span>
+            <Sub>
+              {p.safezone.creada
+                ? `¡Creada! Liquidación fija en ${usd(p.safezone.bloqueo)}`
+                : `faltan ${usd(p.safezone.restanteUsd)} ≈ ${p.safezone.restanteR.toFixed(1).replace(".", ",")} R`}
+            </Sub>
+          </Stat>
+        ) : p.objetivo ? (
           <Stat label="Objetivo de la prueba">
             <span className={p.objetivo.alcanzado ? "text-emerald-500" : "text-slate-900 dark:text-slate-100"}>
               {p.objetivo.pct.toFixed(0)}%
@@ -167,6 +192,42 @@ function PlanProgressCard({
             <span>Beneficio de la cuenta {usd(p.objetivo.beneficioCuenta, true)}</span>
             <span>Objetivo {usd(p.objetivo.usd)} ({p.objetivo.r.toFixed(1).replace(".", ",")} R)</span>
           </div>
+        </div>
+      )}
+
+      {/* Barra de la safezone (fase 2) */}
+      {p.safezone && account && (
+        <div className="space-y-1">
+          <div className="h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+            <div
+              className={`h-full rounded-full ${p.safezone.creada ? "bg-emerald-500" : "bg-sky-500"}`}
+              style={{ width: `${p.safezone.pct}%` }}
+            />
+          </div>
+          <div className="flex justify-between text-[10px] text-slate-400 font-mono">
+            <span>Saldo {usd(account.balance)}</span>
+            <span>Safezone {usd(p.safezone.nivel)} al cierre de sesión</span>
+          </div>
+        </div>
+      )}
+
+      {p.safezone?.creada && (
+        <div className="flex items-start gap-2 p-2.5 rounded-lg text-xs border bg-emerald-500/10 border-emerald-500/20 text-emerald-800 dark:text-emerald-300">
+          <ShieldCheck className="h-4 w-4 shrink-0 mt-0.5" />
+          <span>
+            <strong>Safezone creada.</strong> El drawdown ya no sube: la liquidación queda en {usd(p.safezone.bloqueo)}.
+          </span>
+        </div>
+      )}
+
+      {/* Fase 1 superada */}
+      {p.faseSuperada && (
+        <div className="flex items-start gap-2 p-2.5 rounded-lg text-xs border bg-emerald-500/10 border-emerald-500/20 text-emerald-800 dark:text-emerald-300">
+          <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
+          <span>
+            <strong>Fase 1 superada:</strong> objetivo alcanzado{p.consistencia ? " y consistencia dentro del límite" : ""}. Cuando
+            sincronices la cuenta fondeada, la app te propondrá continuar el plan en fase 2 (safezone).
+          </span>
         </div>
       )}
 
@@ -408,6 +469,21 @@ function PlanEditor({
                 </label>
                 {a && (
                   <span className="flex items-center gap-1.5 text-[11px] text-slate-500">
+                    <select
+                      value={assignmentPhase(a)}
+                      onChange={(e) =>
+                        set(
+                          "asignaciones",
+                          plan.asignaciones.map((x) =>
+                            x.accountId === acc.id ? { ...x, fase: Number(e.target.value) === 2 ? 2 : 1 } : x
+                          )
+                        )
+                      }
+                      className="text-xs rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-1.5 py-1"
+                    >
+                      <option value={1}>Fase 1</option>
+                      <option value={2}>Fase 2</option>
+                    </select>
                     desde
                     <input
                       type="date"
@@ -423,7 +499,7 @@ function PlanEditor({
             );
           })}
           <p className="text-[10px] text-slate-400">
-            Las operaciones de la cuenta desde esa fecha cuentan en el plan. Al pasar la prueba, asigna el mismo plan a la cuenta fondeada.
+            Las operaciones de la cuenta desde esa fecha cuentan en el plan. Fase 1 = evaluación (objetivo y consistencia); fase 2 = cuenta fondeada hasta crear la safezone.
           </p>
         </div>
 
@@ -494,6 +570,56 @@ export function TradingPlanPanel({
     [plans, accountMap, operations]
   );
 
+  // Evaluaciones aprobadas con su cuenta fondeada ya sincronizada: proponer la fase 2
+  const offers = React.useMemo(
+    () => (readOnly ? [] : findPhase2Offers(plans, allAccounts, operations)),
+    [plans, allAccounts, operations, readOnly]
+  );
+  const [offerError, setOfferError] = React.useState<string | null>(null);
+
+  const acceptOffer = async (o: Phase2Offer) => {
+    setOfferError(null);
+    const res = await savePlan({
+      ...o.plan,
+      asignaciones: [
+        ...o.plan.asignaciones,
+        { accountId: o.hacia.id, desde: currentTradingDayKey(), fase: 2, vieneDe: o.desde.id },
+      ],
+    });
+    if (!res.success) return setOfferError(res.error || "No se pudo pasar a fase 2.");
+    await onPlansChanged();
+  };
+
+  // En el dashboard, una evaluación que ya continúa en fase 2 deja de mostrarse
+  const continuadas = new Set(plans.flatMap((p) => p.asignaciones.map((a) => a.vieneDe).filter(Boolean)));
+  const visibleCards = compact ? cards.filter((c) => !continuadas.has(c.account.id)) : cards;
+
+  const offersBox = offers.length > 0 && (
+    <div className="space-y-2">
+      {offers.map((o) => (
+        <div
+          key={o.hacia.id}
+          className="rounded-2xl border border-sky-500/30 bg-sky-500/10 p-3.5 text-xs text-sky-900 dark:text-sky-200 flex items-center justify-between gap-3 flex-wrap"
+        >
+          <span className="flex items-center gap-2">
+            <ShieldCheck className="h-4 w-4 shrink-0" />
+            <span>
+              <strong>{o.desde.nombre || o.desde.id}</strong> superó la fase 1. ¿Continuar “{o.plan.nombre}” en{" "}
+              <strong>fase 2 (safezone)</strong> con <strong>{o.hacia.nombre || o.hacia.id}</strong>?
+            </span>
+          </span>
+          <button
+            onClick={() => acceptOffer(o)}
+            className="px-3 py-1.5 rounded-xl text-xs font-bold bg-sky-500 hover:bg-sky-600 text-white flex items-center gap-1.5 cursor-pointer"
+          >
+            Pasar a fase 2 <ArrowRight className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      ))}
+      {offerError && <div className="text-xs text-rose-500">{offerError}</div>}
+    </div>
+  );
+
   const newPlan = () =>
     setEditing({ ...PLAN_PRESET, id: crypto.randomUUID(), userId, asignaciones: [] });
 
@@ -526,7 +652,7 @@ export function TradingPlanPanel({
   }
 
   if (compact) {
-    if (cards.length === 0) {
+    if (visibleCards.length === 0 && !offersBox) {
       if (readOnly) return null;
       return (
         <button
@@ -539,7 +665,8 @@ export function TradingPlanPanel({
     }
     return (
       <div className="space-y-3">
-        {cards.map((c) => (
+        {offersBox}
+        {visibleCards.map((c) => (
           <PlanProgressCard key={c.key} plan={c.plan} account={c.account} progress={c.progress} compact />
         ))}
       </div>
@@ -602,6 +729,8 @@ export function TradingPlanPanel({
       {plans.length > 0 && cards.length === 0 && (
         <p className="text-xs text-slate-500 dark:text-slate-400">Asigna una cuenta a un plan (botón editar) para ver su progreso.</p>
       )}
+
+      {offersBox}
 
       {cards.map((c) => (
         <PlanProgressCard key={c.key} plan={c.plan} account={c.account} progress={c.progress} />
