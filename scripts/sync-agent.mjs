@@ -265,6 +265,16 @@ function printAccounts(tvData) {
 
 async function syncOnce(config, verbose) {
   const tvData = await extractTradingViewData();
+  // Recién abierto, TradingView tarda en conectar el broker y no da ninguna cuenta.
+  // Antes se subía igual y salía "Sincronización correcta: 0 operaciones en 0 cuentas".
+  if (!tvData.accounts || tvData.accounts.length === 0) {
+    const err = new Error(
+      "TradingView todavía no muestra ninguna cuenta del broker. " +
+        "Abre el panel de trading y comprueba que la cuenta está conectada; se reintenta en 1 minuto."
+    );
+    err.noAccounts = true;
+    throw err;
+  }
   if (verbose) {
     console.log("Cuentas leídas en TradingView:");
     printAccounts(tvData);
@@ -283,19 +293,34 @@ async function main() {
   const config = await loadOrPromptConfig();
   const intervalMin = Number(config.intervalMinutes) > 0 ? Number(config.intervalMinutes) : DEFAULT_INTERVAL_MINUTES;
 
+  // Si TradingView aún no da cuentas, se reintenta al minuto en vez de esperar el intervalo entero
+  let retrySoon = false;
+
   try {
     if (!DRY_RUN) {
       process.stdout.write(`Comprobando acceso a StateTrading (${config.email})... `);
       await authenticate(config.email, config.password);
       console.log("✓");
     }
-    const result = await syncOnce(config, true);
+    // Si el lanzador acaba de abrir TradingView, el broker tarda en conectar: se espera hasta 3 minutos
+    let result;
+    for (let intento = 1; ; intento++) {
+      try {
+        result = await syncOnce(config, true);
+        break;
+      } catch (e) {
+        if (!e.noAccounts || intento >= 12) throw e;
+        if (intento === 1) console.log("\n⏳ TradingView todavía está conectando la cuenta del broker. Esperando...");
+        await new Promise((r) => setTimeout(r, 15000));
+      }
+    }
     if (result) {
       console.log(`\n✓ ${result.message}`);
       for (const c of result.cuentas || []) console.log(`   - ${c}`);
     }
   } catch (err) {
     console.error("\n❌ ERROR:", err.message);
+    retrySoon = Boolean(err.noAccounts);
     if (err.fatal) {
       console.log("\nSi cambiaste de contraseña, borra este archivo y vuelve a abrir el sincronizador:");
       console.log(CONFIG_FILE);
@@ -314,13 +339,15 @@ async function main() {
   console.log("========================================================\n");
 
   while (true) {
-    await new Promise((r) => setTimeout(r, intervalMin * 60 * 1000));
+    await new Promise((r) => setTimeout(r, (retrySoon ? 1 : intervalMin) * 60 * 1000));
     const now = new Date().toLocaleTimeString("es-ES");
     try {
       const result = await syncOnce(config, false);
       console.log(`[${now}] ✓ ${result?.message || "Al día"}`);
+      retrySoon = false;
     } catch (loopErr) {
       console.log(`[${now}] ⚠ ${loopErr.message.split("\n")[0]}`);
+      retrySoon = Boolean(loopErr.noAccounts);
     }
   }
 }
