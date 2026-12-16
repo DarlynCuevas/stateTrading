@@ -1,6 +1,6 @@
 import { createClient } from "@/lib/supabase/client";
-import type { Account, Operation } from "./operations";
-import { tradingDayKey } from "./trading-day";
+import { isAccountBurned, type Account, type Operation } from "./operations";
+import { currentTradingDayKey, tradingDayKey } from "./trading-day";
 import { detectPropFirm, getDefaultDrawdownMax, getTrailingLockLevel } from "./account-rules";
 
 // ─── Tipos ──────────────────────────────────────────────────────────────────
@@ -13,11 +13,16 @@ import { detectPropFirm, getDefaultDrawdownMax, getTrailingLockLevel } from "./a
  */
 export type PlanPhase = 1 | 2;
 
+/** Cómo acaba un intento (una cuenta en una fase). */
+export type AttemptResult = "en_curso" | "pasada" | "quemada";
+
 export interface PlanAssignment {
   accountId: string;
   desde: string; // día de trading AAAA-MM-DD desde el que cuenta el plan
   fase?: PlanPhase; // sin valor = 1 (asignaciones anteriores a las fases)
   vieneDe?: string; // fase 2: cuenta de evaluación de la que viene
+  /** Resultado marcado a mano; sin valor = se detecta solo (objetivo/safezone, cuenta quemada o reseteada). */
+  resultado?: AttemptResult;
 }
 
 export const assignmentPhase = (a: PlanAssignment): PlanPhase => (a.fase === 2 ? 2 : 1);
@@ -158,14 +163,33 @@ export interface PlanTradeRow {
   r: number;
   fueraDePlan: boolean;
   dentroMuestra: boolean;
+  bloque: number; // 1 = operaciones 1…muestra, 2 = la siguiente tanda…
+  cierre: string; // instante de cierre (o apertura) para ordenar entre cuentas
+}
+
+/** Resumen de un bloque de N operaciones (N = muestra del plan). */
+export interface PlanBlock {
+  numero: number;
+  desdeOp: number;
+  hastaOp: number;
+  operaciones: number;
+  completo: boolean;
+  ganadas: number;
+  perdidas: number;
+  winRate: number;
+  totalR: number;
+  totalPnl: number;
 }
 
 export interface PlanProgress {
   operaciones: PlanTradeRow[];
   total: number;
-  muestra: number;
-  muestraCompleta: boolean;
-  extra: number; // operaciones por encima de la muestra
+  muestra: number; // tamaño de cada bloque
+  muestraCompleta: boolean; // al menos un bloque completo
+  extra: number; // operaciones por encima del primer bloque
+  bloques: PlanBlock[];
+  bloqueActual: number; // bloque en el que cae la próxima operación
+  enBloque: number; // operaciones ya hechas del bloque actual (0…muestra-1)
   ganadas: number;
   perdidas: number;
   breakeven: number;
@@ -250,8 +274,11 @@ export function computePlanProgress(
       // Fuera de plan solo si el stop (sin comisiones) supera el riesgo + el margen del plan
       fueraDePlan: perdidaBruta > riesgoOp + plan.toleranciaUsd + 1e-9,
       dentroMuestra: i < plan.muestraOperaciones,
+      bloque: Math.floor(i / Math.max(1, plan.muestraOperaciones)) + 1,
+      cierre: String(op.closeTime || op.openTime || ""),
     };
   });
+  const bloques = summarizeBlocks(filas, plan.muestraOperaciones);
 
   const ganadoras = filas.filter((f) => f.netPnl > 0);
   const perdedoras = filas.filter((f) => f.netPnl < 0);
@@ -341,6 +368,9 @@ export function computePlanProgress(
     muestra: plan.muestraOperaciones,
     muestraCompleta: filas.length >= plan.muestraOperaciones,
     extra: Math.max(0, filas.length - plan.muestraOperaciones),
+    bloques,
+    bloqueActual: Math.floor(filas.length / Math.max(1, plan.muestraOperaciones)) + 1,
+    enBloque: filas.length % Math.max(1, plan.muestraOperaciones),
     ganadas: ganadoras.length,
     perdidas: perdedoras.length,
     breakeven: filas.length - ganadoras.length - perdedoras.length,
@@ -411,4 +441,296 @@ export function findPhase2Offers(
     }
   }
   return offers;
+}
+
+// ─── Bloques ────────────────────────────────────────────────────────────────
+
+/** Agrupa las operaciones en bloques de `muestra` (1–10, 11–20…). La cuenta no se para en el primero. */
+export function summarizeBlocks(filas: PlanTradeRow[], muestra: number): PlanBlock[] {
+  const n = Math.max(1, muestra);
+  const bloques: PlanBlock[] = [];
+  for (let i = 0; i < filas.length; i += n) {
+    const tramo = filas.slice(i, i + n);
+    const ganadas = tramo.filter((f) => f.netPnl > 0).length;
+    bloques.push({
+      numero: i / n + 1,
+      desdeOp: i + 1,
+      hastaOp: i + n,
+      operaciones: tramo.length,
+      completo: tramo.length === n,
+      ganadas,
+      perdidas: tramo.filter((f) => f.netPnl < 0).length,
+      winRate: r2((ganadas / tramo.length) * 100),
+      totalR: r2(tramo.reduce((s, f) => s + f.r, 0)),
+      totalPnl: r2(tramo.reduce((s, f) => s + f.netPnl, 0)),
+    });
+  }
+  return bloques;
+}
+
+// ─── Intentos (cada cuenta en cada fase) ────────────────────────────────────
+
+export interface PlanAttempt {
+  key: string;
+  plan: TradingPlan;
+  assignment: PlanAssignment; // con el id real del intento (los resets archivados son "<id>-R<n>")
+  account: Account | undefined;
+  progress: PlanProgress;
+  fase: PlanPhase;
+  resultado: AttemptResult;
+  manual: boolean; // resultado marcado a mano
+  reset: number | null; // n del archivo "<id>-R<n>", null para la cuenta viva
+  inicio: string; // AAAA-MM-DD
+  fin: string | null; // día en que pasó o se quemó; null si sigue en curso
+  disparos: number; // operaciones hasta pasar/quemar (en curso: las hechas)
+  diasSesion: number; // días de sesión con operaciones
+  diasNaturales: number; // días de calendario de inicio a fin (o hoy)
+  totalR: number;
+  totalPnl: number;
+  winRate: number;
+}
+
+function daysBetween(a: string, b: string): number {
+  const ms = Date.parse(`${b}T12:00:00Z`) - Date.parse(`${a}T12:00:00Z`);
+  return Number.isFinite(ms) ? Math.round(ms / 86400000) : 0;
+}
+
+/** Primer día del plan en el que el saldo al cierre de la sesión llega a `nivel` (safezone). */
+function dayReaching(nivel: number, account: Account, operations: Operation[], dias: string[]): string | null {
+  const porDia = new Map<string, number>();
+  operations
+    .filter((op) => op.cuentaId === account.id)
+    .forEach((op) => {
+      const d = tradingDayKey(op.closeTime || op.openTime);
+      if (d) porDia.set(d, (porDia.get(d) ?? 0) + (op.netPnl ?? op.pnl ?? 0));
+    });
+  for (const dia of [...new Set(dias)].sort()) {
+    // Saldo al cierre de `dia` = saldo actual − lo ganado en los días posteriores
+    let despues = 0;
+    porDia.forEach((v, d) => {
+      if (d > dia) despues += v;
+    });
+    if (account.balance - despues >= nivel - 1e-9) return dia;
+  }
+  return null;
+}
+
+function buildAttempt(
+  plan: TradingPlan,
+  assignment: PlanAssignment,
+  account: Account | undefined,
+  operations: Operation[],
+  inicio: string,
+  reset: number | null
+): PlanAttempt {
+  const progress = computePlanProgress(plan, assignment, account, operations);
+  const fase = assignmentPhase(assignment);
+
+  let auto: AttemptResult = "en_curso";
+  if (fase === 1 && progress.faseSuperada) auto = "pasada";
+  else if (fase === 2 && progress.safezone?.creada) auto = "pasada";
+  else if (reset !== null || (account && isAccountBurned(account))) auto = "quemada";
+  const manual = reset === null && !!assignment.resultado;
+  const resultado = manual ? assignment.resultado! : auto;
+
+  // En fase 2 la cuenta sigue operando tras la safezone: el intento acaba el día en que se creó
+  let filas = progress.operaciones;
+  if (resultado === "pasada" && fase === 2 && account && progress.safezone) {
+    const dia = dayReaching(progress.safezone.nivel, account, operations, filas.map((f) => f.dia));
+    if (dia) filas = filas.filter((f) => f.dia <= dia);
+  }
+
+  const fin = resultado === "en_curso" ? null : filas.length ? filas[filas.length - 1].dia : inicio;
+  const ganadas = filas.filter((f) => f.netPnl > 0).length;
+  return {
+    key: `${plan.id}-${assignment.accountId}`,
+    plan,
+    assignment,
+    account,
+    progress,
+    fase,
+    resultado,
+    manual,
+    reset,
+    inicio,
+    fin,
+    disparos: filas.length,
+    diasSesion: new Set(filas.map((f) => f.dia)).size,
+    diasNaturales: Math.max(1, daysBetween(inicio, fin ?? currentTradingDayKey()) + 1),
+    totalR: r2(filas.reduce((s, f) => s + f.r, 0)),
+    totalPnl: r2(filas.reduce((s, f) => s + f.netPnl, 0)),
+    winRate: filas.length ? r2((ganadas / filas.length) * 100) : 0,
+  };
+}
+
+/**
+ * Todos los intentos de los planes: cada cuenta asignada y, antes de ella, sus resets archivados
+ * ("<id>-R1", "<id>-R2"…), que cuentan como intentos quemados de la misma fase.
+ */
+export function listAttempts(plans: TradingPlan[], accounts: Account[], operations: Operation[]): PlanAttempt[] {
+  const byId = new Map(accounts.map((a) => [a.id, a]));
+  const out: PlanAttempt[] = [];
+  for (const plan of plans) {
+    for (const a of plan.asignaciones) {
+      const archivos = accounts
+        .map((acc) => {
+          const m = acc.id.startsWith(`${a.accountId}-R`) ? /^(\d+)$/.exec(acc.id.slice(a.accountId.length + 2)) : null;
+          return m ? { acc, n: Number(m[1]) } : null;
+        })
+        .filter((x): x is { acc: Account; n: number } => !!x)
+        .sort((x, y) => x.n - y.n);
+
+      let inicio = a.desde;
+      for (const { acc, n } of archivos) {
+        const intento = buildAttempt(plan, { ...a, accountId: acc.id, resultado: undefined }, acc, operations, inicio, n);
+        if (intento.progress.total === 0) continue; // reset de antes de empezar el plan
+        out.push(intento);
+        // El intento siguiente empieza tras la última operación del reseteado
+        inicio = intento.progress.operaciones[intento.progress.operaciones.length - 1].dia;
+      }
+
+      const viva = byId.get(a.accountId);
+      if (viva) out.push(buildAttempt(plan, a, viva, operations, inicio, null));
+    }
+  }
+  return out;
+}
+
+// ─── Estadísticas globales ──────────────────────────────────────────────────
+
+export interface RangeStat {
+  media: number;
+  min: number;
+  max: number;
+}
+
+export interface PhaseStats {
+  intentos: number;
+  pasadas: number;
+  quemadas: number;
+  enCurso: number;
+  tasaPaso: number | null; // % de pasadas sobre los intentos terminados
+  disparos: RangeStat | null; // de los intentos pasados
+  diasSesion: RangeStat | null;
+  diasNaturales: RangeStat | null;
+}
+
+export interface Projection {
+  r: number; // R que hay que ganar
+  disparos: number;
+  dias: number; // días de sesión al ritmo actual
+}
+
+export interface PlanStats {
+  disparos: number;
+  ganadas: number;
+  perdidas: number;
+  breakeven: number;
+  winRate: number;
+  esperanzaR: number; // R medio por disparo
+  esperanzaUsd: number;
+  rMedioGanadoras: number;
+  rMedioPerdedoras: number;
+  totalR: number;
+  totalPnl: number;
+  profitFactor: number | null;
+  rachaGanadora: number;
+  rachaPerdedora: number;
+  diasOperados: number;
+  disparosPorDia: number;
+  fase1: PhaseStats;
+  fase2: PhaseStats;
+  proyeccion: { fase1: Projection | null; fase2: Projection | null };
+}
+
+function rangeOf(xs: number[]): RangeStat | null {
+  if (!xs.length) return null;
+  return {
+    media: r2(xs.reduce((s, x) => s + x, 0) / xs.length),
+    min: Math.min(...xs),
+    max: Math.max(...xs),
+  };
+}
+
+function phaseStats(intentos: PlanAttempt[]): PhaseStats {
+  const pasadas = intentos.filter((i) => i.resultado === "pasada");
+  const quemadas = intentos.filter((i) => i.resultado === "quemada").length;
+  const terminados = pasadas.length + quemadas;
+  return {
+    intentos: intentos.length,
+    pasadas: pasadas.length,
+    quemadas,
+    enCurso: intentos.length - terminados,
+    tasaPaso: terminados ? r2((pasadas.length / terminados) * 100) : null,
+    disparos: rangeOf(pasadas.map((i) => i.disparos)),
+    diasSesion: rangeOf(pasadas.map((i) => i.diasSesion)),
+    diasNaturales: rangeOf(pasadas.map((i) => i.diasNaturales)),
+  };
+}
+
+export function computePlanStats(attempts: PlanAttempt[]): PlanStats {
+  const filas = attempts.flatMap((a) => a.progress.operaciones).sort((x, y) => x.cierre.localeCompare(y.cierre));
+  const ganadoras = filas.filter((f) => f.netPnl > 0);
+  const perdedoras = filas.filter((f) => f.netPnl < 0);
+  const media = (xs: number[]) => (xs.length ? r2(xs.reduce((s, x) => s + x, 0) / xs.length) : 0);
+  const sumaGanada = ganadoras.reduce((s, f) => s + f.netPnl, 0);
+  const sumaPerdida = -perdedoras.reduce((s, f) => s + f.netPnl, 0);
+
+  let rachaG = 0, rachaP = 0, g = 0, p = 0;
+  for (const f of filas) {
+    g = f.netPnl > 0 ? g + 1 : 0;
+    p = f.netPnl < 0 ? p + 1 : 0;
+    rachaG = Math.max(rachaG, g);
+    rachaP = Math.max(rachaP, p);
+  }
+
+  const diasOperados = new Set(filas.map((f) => f.dia)).size;
+  const disparosPorDia = diasOperados ? r2(filas.length / diasOperados) : 0;
+  const esperanzaR = media(filas.map((f) => f.r));
+
+  // Proyección con el plan que más operaciones tiene (su riesgo y su objetivo)
+  const porPlan = new Map<string, { plan: TradingPlan; n: number; account?: Account }>();
+  attempts.forEach((a) => {
+    const e = porPlan.get(a.plan.id) ?? { plan: a.plan, n: 0, account: a.account };
+    e.n += a.progress.total;
+    porPlan.set(a.plan.id, e);
+  });
+  const ref = [...porPlan.values()].sort((x, y) => y.n - x.n)[0];
+  const proyectar = (r: number): Projection | null => {
+    if (!(r > 0) || !(esperanzaR > 0)) return null;
+    const disparos = Math.ceil(r / esperanzaR);
+    return { r: r2(r), disparos, dias: disparosPorDia > 0 ? Math.ceil(disparos / disparosPorDia) : 0 };
+  };
+  let proyeccion: PlanStats["proyeccion"] = { fase1: null, fase2: null };
+  if (ref && ref.plan.riesgoPorOperacion > 0) {
+    const riesgo = ref.plan.riesgoPorOperacion;
+    const inicial = ref.account?.balanceInicial || 25000;
+    const dd = ref.account?.reglas?.drawdownMax || getDefaultDrawdownMax(inicial);
+    proyeccion = {
+      fase1: ref.plan.objetivoUsd ? proyectar(ref.plan.objetivoUsd / riesgo) : null,
+      fase2: proyectar((getTrailingLockLevel(inicial) - inicial + dd) / riesgo),
+    };
+  }
+
+  return {
+    disparos: filas.length,
+    ganadas: ganadoras.length,
+    perdidas: perdedoras.length,
+    breakeven: filas.length - ganadoras.length - perdedoras.length,
+    winRate: filas.length ? r2((ganadoras.length / filas.length) * 100) : 0,
+    esperanzaR,
+    esperanzaUsd: media(filas.map((f) => f.netPnl)),
+    rMedioGanadoras: media(ganadoras.map((f) => f.r)),
+    rMedioPerdedoras: media(perdedoras.map((f) => f.r)),
+    totalR: r2(filas.reduce((s, f) => s + f.r, 0)),
+    totalPnl: r2(filas.reduce((s, f) => s + f.netPnl, 0)),
+    profitFactor: sumaPerdida > 0 ? r2(sumaGanada / sumaPerdida) : null,
+    rachaGanadora: rachaG,
+    rachaPerdedora: rachaP,
+    diasOperados,
+    disparosPorDia,
+    fase1: phaseStats(attempts.filter((a) => a.fase === 1)),
+    fase2: phaseStats(attempts.filter((a) => a.fase === 2)),
+    proyeccion,
+  };
 }

@@ -7,13 +7,17 @@ import {
   TradingPlan,
   PlanProgress,
   PLAN_PRESET,
-  computePlanProgress,
   savePlan,
   deletePlan,
   assignmentPhase,
   findPhase2Offers,
   Phase2Offer,
+  PlanAttempt,
+  AttemptResult,
+  listAttempts,
+  computePlanStats,
 } from "@/lib/plans";
+import { PlanStatsPanel, ResultBadge } from "@/components/plan-stats";
 import { currentTradingDayKey } from "@/lib/trading-day";
 import {
   Target,
@@ -46,16 +50,20 @@ function PlanProgressCard({
   plan,
   account,
   progress,
+  attempt,
   compact,
 }: {
   plan: TradingPlan;
   account: Account | undefined;
   progress: PlanProgress;
+  attempt?: PlanAttempt;
   compact?: boolean;
 }) {
   const p = progress;
-  const enCurso = Math.min(p.total, p.muestra);
-  const segmentos = Array.from({ length: p.muestra }, (_, i) => p.operaciones[i]);
+  // Bloque que se ve en la barra: el que está en curso, o el último cerrado si aún no ha empezado el siguiente
+  const bloqueVisible = p.enBloque === 0 && p.total > 0 ? p.bloqueActual - 1 : p.bloqueActual;
+  const opsBloque = p.operaciones.filter((o) => o.bloque === bloqueVisible);
+  const segmentos = Array.from({ length: p.muestra }, (_, i) => opsBloque[i]);
 
   return (
     <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 shadow-sm space-y-4">
@@ -77,25 +85,28 @@ function PlanProgressCard({
               >
                 {p.fase === 2 ? "Fase 2 · Safezone" : "Fase 1 · Evaluación"}
               </span>
+              {attempt && attempt.resultado !== "en_curso" && <ResultBadge resultado={attempt.resultado} manual={attempt.manual} />}
             </div>
             <div className="text-[11px] text-slate-500 dark:text-slate-400">
-              1 R = {usd(plan.riesgoPorOperacion)} (margen +{usd(plan.toleranciaUsd)}) · muestra de {plan.muestraOperaciones} operaciones
+              1 R = {usd(plan.riesgoPorOperacion)} (margen +{usd(plan.toleranciaUsd)}) · bloques de {plan.muestraOperaciones} operaciones
               {plan.setup ? ` · ${plan.setup}` : ""}
             </div>
           </div>
         </div>
         <div className="text-right">
           <div className="text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-semibold">
-            {p.muestraCompleta ? "Muestra completada" : "Operación"}
+            Disparos
           </div>
           <div className="text-xl font-extrabold font-mono text-slate-900 dark:text-slate-100">
-            {enCurso} <span className="text-slate-400 font-medium text-sm">de {p.muestra}</span>
-            {p.extra > 0 && <span className="text-xs text-slate-400 font-medium"> (+{p.extra})</span>}
+            {p.total}
+          </div>
+          <div className="text-[10px] text-slate-400 font-mono">
+            bloque {bloqueVisible} · {opsBloque.length} de {p.muestra}
           </div>
         </div>
       </div>
 
-      {/* Barra de la muestra: un segmento por operación */}
+      {/* Barra del bloque visible: un segmento por operación */}
       <div className="flex gap-1">
         {segmentos.map((op, i) => (
           <div
@@ -103,7 +114,7 @@ function PlanProgressCard({
             title={
               op
                 ? `#${op.numero} ${op.dia} ${op.symbol} · ${usd(op.netPnl, true)} · ${rFmt(op.r)}${op.fueraDePlan ? " · FUERA DE PLAN" : ""}`
-                : `Operación ${i + 1} pendiente`
+                : `Operación ${(bloqueVisible - 1) * p.muestra + i + 1} pendiente`
             }
             className={`h-2.5 flex-1 rounded-full ${
               !op
@@ -120,12 +131,15 @@ function PlanProgressCard({
 
       {/* Contadores */}
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
-        <Stat label="Balas restantes">
-          <span className={p.muestraCompleta ? "text-slate-400" : "text-slate-900 dark:text-slate-100"}>
-            {Math.max(0, p.muestra - p.total)}
+        <Stat label={`Bloque ${bloqueVisible}`}>
+          <span className="text-slate-900 dark:text-slate-100">
+            {opsBloque.length}
             <span className="text-sm text-slate-400 font-medium"> de {p.muestra}</span>
           </span>
-          <Sub>{Math.min(p.total, p.muestra)} usada{Math.min(p.total, p.muestra) === 1 ? "" : "s"} · cada operación gasta una</Sub>
+          <Sub>
+            {p.total} disparo{p.total === 1 ? "" : "s"} en total
+            {attempt ? ` · ${attempt.diasSesion} día${attempt.diasSesion === 1 ? "" : "s"} de sesión` : ""}
+          </Sub>
         </Stat>
 
         <Stat label="Resultado del plan">
@@ -251,22 +265,40 @@ function PlanProgressCard({
         </div>
       )}
 
-      {/* Veredicto al completar la muestra */}
+      {/* Resumen por bloques: la cuenta sigue contando después del primero */}
       {p.muestraCompleta && !compact && (
-        <div
-          className={`p-3 rounded-xl border text-xs space-y-1 ${
-            p.totalR > 0
-              ? "bg-emerald-500/10 border-emerald-500/20 text-emerald-900 dark:text-emerald-200"
-              : "bg-rose-500/10 border-rose-500/20 text-rose-900 dark:text-rose-200"
-          }`}
-        >
-          <div className="font-bold flex items-center gap-1.5">
-            {p.totalR > 0 ? <CheckCircle2 className="h-4 w-4" /> : <AlertTriangle className="h-4 w-4" />}
-            Resultado de la muestra: {p.totalR > 0 ? "el método es positivo" : "el método no es positivo"} en estas {p.muestra} operaciones
+        <div className="space-y-1.5">
+          <div className="text-[10px] uppercase tracking-wider font-semibold text-slate-500 dark:text-slate-400">
+            Bloques de {p.muestra} operaciones
           </div>
-          <div className="font-mono">
-            Acierto {p.winRate.toFixed(0)}% · R medio {rFmt(p.rMedio)} · ganadoras {rFmt(p.rMedioGanadoras)} · perdedoras{" "}
-            {rFmt(p.rMedioPerdedoras)}
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs font-mono">
+              <tbody>
+                {p.bloques.map((b) => (
+                  <tr key={b.numero} className="border-t border-slate-100 dark:border-slate-800">
+                    <td className="py-1.5 pr-2 font-sans font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                      {b.completo ? (
+                        b.totalR > 0 ? (
+                          <CheckCircle2 className="inline h-3.5 w-3.5 mr-1 text-emerald-500" />
+                        ) : (
+                          <AlertTriangle className="inline h-3.5 w-3.5 mr-1 text-rose-500" />
+                        )
+                      ) : null}
+                      Bloque {b.numero}
+                    </td>
+                    <td className="py-1.5 pr-2 text-slate-400 whitespace-nowrap">
+                      ops {b.desdeOp}–{b.completo ? b.hastaOp : b.desdeOp + b.operaciones - 1}
+                      {!b.completo && " (en curso)"}
+                    </td>
+                    <td className="py-1.5 pr-2 text-slate-500 whitespace-nowrap">
+                      {b.ganadas}G / {b.perdidas}P · {b.winRate.toFixed(0)}%
+                    </td>
+                    <td className={`py-1.5 pr-2 text-right font-semibold ${pnlColor(b.totalR)}`}>{rFmt(b.totalR)}</td>
+                    <td className={`py-1.5 text-right ${pnlColor(b.totalPnl)}`}>{usd(b.totalPnl, true)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         </div>
       )}
@@ -291,7 +323,7 @@ function PlanProgressCard({
                 <tr key={op.id} className="border-t border-slate-100 dark:border-slate-800">
                   <td className="py-1.5 pr-2 text-slate-500">
                     {op.numero}
-                    {!op.dentroMuestra && <span className="text-[9px] text-slate-400"> extra</span>}
+                    {p.muestraCompleta && <span className="text-[9px] text-slate-400"> B{op.bloque}</span>}
                   </td>
                   <td className="py-1.5 pr-2 text-slate-600 dark:text-slate-300">{op.dia}</td>
                   <td className="py-1.5 pr-2 text-slate-800 dark:text-slate-200">{op.symbol}</td>
@@ -484,6 +516,26 @@ function PlanEditor({
                       <option value={1}>Fase 1</option>
                       <option value={2}>Fase 2</option>
                     </select>
+                    <select
+                      value={a.resultado ?? ""}
+                      title="Resultado del intento. Automático: pasada al llegar al objetivo (fase 1) o a la safezone (fase 2); quemada si la cuenta se liquida o se resetea."
+                      onChange={(e) =>
+                        set(
+                          "asignaciones",
+                          plan.asignaciones.map((x) =>
+                            x.accountId === acc.id
+                              ? { ...x, resultado: (e.target.value || undefined) as AttemptResult | undefined }
+                              : x
+                          )
+                        )
+                      }
+                      className="text-xs rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-1.5 py-1"
+                    >
+                      <option value="">Automático</option>
+                      <option value="en_curso">En curso</option>
+                      <option value="pasada">Pasada</option>
+                      <option value="quemada">Quemada</option>
+                    </select>
                     desde
                     <input
                       type="date"
@@ -499,7 +551,7 @@ function PlanEditor({
             );
           })}
           <p className="text-[10px] text-slate-400">
-            Las operaciones de la cuenta desde esa fecha cuentan en el plan. Fase 1 = evaluación (objetivo y consistencia); fase 2 = cuenta fondeada hasta crear la safezone.
+            Las operaciones de la cuenta desde esa fecha cuentan en el plan. Fase 1 = evaluación (objetivo y consistencia); fase 2 = cuenta fondeada hasta crear la safezone. El resultado se detecta solo; márcalo a mano solo si la app se equivoca.
           </p>
         </div>
 
@@ -554,20 +606,17 @@ export function TradingPlanPanel({
     [allAccounts]
   );
 
-  // Una tarjeta por cuenta asignada (solo cuentas existentes)
+  // Todos los intentos (cuentas asignadas y sus resets archivados) y las estadísticas que salen de ellos
+  const attempts = React.useMemo(() => listAttempts(plans, allAccounts, operations), [plans, allAccounts, operations]);
+  const stats = React.useMemo(() => computePlanStats(attempts), [attempts]);
+
+  // Una tarjeta por cuenta asignada (solo cuentas existentes; los resets archivados van al historial)
   const cards = React.useMemo(
     () =>
-      plans.flatMap((plan) =>
-        plan.asignaciones
-          .filter((a) => accountMap[a.accountId])
-          .map((a) => ({
-            key: `${plan.id}-${a.accountId}`,
-            plan,
-            account: accountMap[a.accountId],
-            progress: computePlanProgress(plan, a, accountMap[a.accountId], operations),
-          }))
-      ),
-    [plans, accountMap, operations]
+      attempts
+        .filter((at) => at.reset === null && accountMap[at.assignment.accountId])
+        .map((at) => ({ key: at.key, plan: at.plan, account: at.account!, progress: at.progress, attempt: at })),
+    [attempts, accountMap]
   );
 
   // Evaluaciones aprobadas con su cuenta fondeada ya sincronizada: proponer la fase 2
@@ -590,9 +639,13 @@ export function TradingPlanPanel({
     await onPlansChanged();
   };
 
-  // En el dashboard, una evaluación que ya continúa en fase 2 deja de mostrarse
+  // Intentos terminados: cuentas quemadas y evaluaciones que ya continúan en fase 2.
+  // La fondeada con la safezone creada sigue a la vista: se sigue operando en ella.
   const continuadas = new Set(plans.flatMap((p) => p.asignaciones.map((a) => a.vieneDe).filter(Boolean)));
-  const visibleCards = compact ? cards.filter((c) => !continuadas.has(c.account.id)) : cards;
+  const terminada = (c: (typeof cards)[number]) =>
+    c.attempt.resultado === "quemada" || continuadas.has(c.account.id);
+  const visibleCards = cards.filter((c) => !terminada(c));
+  const finishedCards = cards.filter(terminada);
 
   const offersBox = offers.length > 0 && (
     <div className="space-y-2">
@@ -667,7 +720,7 @@ export function TradingPlanPanel({
       <div className="space-y-3">
         {offersBox}
         {visibleCards.map((c) => (
-          <PlanProgressCard key={c.key} plan={c.plan} account={c.account} progress={c.progress} compact />
+          <PlanProgressCard key={c.key} plan={c.plan} account={c.account} progress={c.progress} attempt={c.attempt} compact />
         ))}
       </div>
     );
@@ -681,7 +734,7 @@ export function TradingPlanPanel({
             <Crosshair className="h-4 w-4 text-indigo-500" /> Mi plan de trading
           </h3>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Riesgo fijo por operación, muestra de N operaciones para validar el método y balas que te quedan antes de la liquidación.
+            Riesgo fijo por operación, disparos contados en bloques de N sin tope, y tus estadísticas por cuenta y por fase.
           </p>
         </div>
         {!readOnly && (
@@ -730,11 +783,26 @@ export function TradingPlanPanel({
         <p className="text-xs text-slate-500 dark:text-slate-400">Asigna una cuenta a un plan (botón editar) para ver su progreso.</p>
       )}
 
+      {attempts.length > 0 && <PlanStatsPanel stats={stats} attempts={attempts} />}
+
       {offersBox}
 
-      {cards.map((c) => (
-        <PlanProgressCard key={c.key} plan={c.plan} account={c.account} progress={c.progress} />
+      {visibleCards.map((c) => (
+        <PlanProgressCard key={c.key} plan={c.plan} account={c.account} progress={c.progress} attempt={c.attempt} />
       ))}
+
+      {finishedCards.length > 0 && (
+        <details className="group">
+          <summary className="cursor-pointer text-xs font-semibold text-slate-500 dark:text-slate-400 hover:text-indigo-500 select-none">
+            Cuentas terminadas ({finishedCards.length}) — quemadas o que ya pasaron a fase 2
+          </summary>
+          <div className="space-y-3 mt-3">
+            {finishedCards.map((c) => (
+              <PlanProgressCard key={c.key} plan={c.plan} account={c.account} progress={c.progress} attempt={c.attempt} />
+            ))}
+          </div>
+        </details>
+      )}
 
       {editing && (
         <PlanEditor
