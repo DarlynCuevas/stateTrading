@@ -100,9 +100,9 @@ async function authenticate(email, password) {
 const EXTRACTOR_SCRIPT = `(async function () {
   try {
     const trading = window.TradingViewApi && window.TradingViewApi._tradingService && window.TradingViewApi._tradingService.trading();
-    if (!trading) return { error: "TradingView no tiene activo el panel de trading" };
+    if (!trading) return { error: "TradingView no tiene activo el panel de trading", notReady: true };
     const broker = trading._activeBroker;
-    if (!broker) return { error: "No hay ningún broker conectado en TradingView" };
+    if (!broker) return { error: "No hay ningún broker conectado en TradingView", notReady: true };
     const conn = broker._brokerConnection;
     if (!conn || typeof conn._restFetch !== "function" || typeof conn._currentRequestsEnvironment !== "function") {
       return { error: "Esta versión de TradingView no permite leer el broker (falta el acceso REST)" };
@@ -185,12 +185,20 @@ const EXTRACTOR_SCRIPT = `(async function () {
   }
 })()`;
 
+// Error de "TradingView todavía no está listo" (recién abierto: puerto, gráfico o broker sin cargar).
+// Se trata como el caso sin cuentas: se espera y se reintenta en vez de esperar el intervalo entero.
+function notReady(message) {
+  const err = new Error(message);
+  err.noAccounts = true;
+  return err;
+}
+
 async function extractTradingViewData(port = 9222) {
   let listRes;
   try {
     listRes = await fetch(`http://127.0.0.1:${port}/json/list`);
   } catch {
-    throw new Error(
+    throw notReady(
       `No se pudo conectar a TradingView Desktop en el puerto ${port}. ` +
         `Ábrelo con el acceso de sincronización (Abrir-TradingView).`
     );
@@ -201,7 +209,7 @@ async function extractTradingViewData(port = 9222) {
     targets.find((t) => t.type === "page" && /tradingview\.com\/chart/i.test(t.url)) ||
     targets.find((t) => t.type === "page" && /tradingview/i.test(t.url));
   if (!chartTarget || !chartTarget.webSocketDebuggerUrl) {
-    throw new Error("No hay ningún gráfico abierto en TradingView Desktop.");
+    throw notReady("No hay ningún gráfico abierto en TradingView Desktop.");
   }
 
   return new Promise((resolve, reject) => {
@@ -228,7 +236,7 @@ async function extractTradingViewData(port = 9222) {
       ws.close();
       const res = data.result?.result?.value;
       if (!res) return reject(new Error("Respuesta vacía de TradingView"));
-      if (res.error) return reject(new Error(res.error));
+      if (res.error) return reject(res.notReady ? notReady(res.error) : new Error(res.error));
       resolve(res);
     };
     ws.onerror = (err) => {
