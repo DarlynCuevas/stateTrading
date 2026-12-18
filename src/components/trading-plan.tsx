@@ -174,6 +174,7 @@ function PlanProgressCard({
               {p.objetivo.alcanzado
                 ? `¡Alcanzado! (${usd(p.objetivo.usd)})`
                 : `faltan ${usd(p.objetivo.restanteUsd)} ≈ ${p.objetivo.restanteR.toFixed(1).replace(".", ",")} R`}
+              {p.objetivo.subidoPorConsistencia && ` · subido de ${usd(p.objetivo.base)} por la consistencia`}
             </Sub>
           </Stat>
         ) : (
@@ -204,7 +205,10 @@ function PlanProgressCard({
           </div>
           <div className="flex justify-between text-[10px] text-slate-400 font-mono">
             <span>Beneficio de la cuenta {usd(p.objetivo.beneficioCuenta, true)}</span>
-            <span>Objetivo {usd(p.objetivo.usd)} ({p.objetivo.r.toFixed(1).replace(".", ",")} R)</span>
+            <span>
+              Objetivo {usd(p.objetivo.usd)} ({p.objetivo.r.toFixed(1).replace(".", ",")} R)
+              {p.objetivo.subidoPorConsistencia && ` · base ${usd(p.objetivo.base)}`}
+            </span>
           </div>
         </div>
       )}
@@ -260,7 +264,10 @@ function PlanProgressCard({
             {usd(p.consistencia.mejorDia)}.{" "}
             {p.consistencia.ok
               ? "Dentro del límite."
-              : `Para pasar con este mejor día necesitas al menos ${usd(p.consistencia.beneficioNecesario)} de beneficio total.`}
+              : `Con este mejor día Lucid sube el objetivo a ${usd(p.consistencia.beneficioNecesario)}.`}
+            {p.consistencia.maxDiaSinSubir > 0 &&
+              !p.objetivo?.alcanzado &&
+              ` Máximo por día sin que vuelva a subir: ${usd(p.consistencia.maxDiaSinSubir)}.`}
           </span>
         </div>
       )}

@@ -206,7 +206,9 @@ export interface PlanProgress {
   perdidaMedia: number; // media de las pérdidas brutas (para compensar unas con otras)
   diasConExceso: number;
   objetivo: {
-    usd: number;
+    usd: number; // objetivo efectivo: el del plan o el subido por la consistencia (mejor día ÷ %)
+    base: number; // objetivo del plan
+    subidoPorConsistencia: boolean;
     r: number;
     beneficioCuenta: number;
     restanteUsd: number;
@@ -220,6 +222,7 @@ export interface PlanProgress {
     mejorDia: number;
     ok: boolean;
     beneficioNecesario: number; // beneficio total para que el mejor día quede dentro del límite
+    maxDiaSinSubir: number; // lo máximo que se puede ganar en un día sin que suba el objetivo
   } | null;
   fase: PlanPhase;
   /** Fase 1: objetivo alcanzado y consistencia dentro del límite (si el plan la tiene). */
@@ -302,19 +305,6 @@ export function computePlanProgress(
   // Objetivo: beneficio de la cuenta completa (es lo que mira la firma)
   const beneficioCuenta = account ? r2(balance - (account.balanceInicial ?? balance)) : 0;
   const fase = assignmentPhase(assignment);
-  // El objetivo y la consistencia son reglas de la evaluación: en la fondeada manda la safezone
-  const objetivo = fase === 1 && plan.objetivoUsd
-    ? {
-        usd: plan.objetivoUsd,
-        r: r2(plan.objetivoUsd / riesgo),
-        beneficioCuenta,
-        restanteUsd: r2(Math.max(0, plan.objetivoUsd - beneficioCuenta)),
-        restanteR: r2(Math.max(0, plan.objetivoUsd - beneficioCuenta) / riesgo),
-        pct: Math.max(0, Math.min(100, (beneficioCuenta / plan.objetivoUsd) * 100)),
-        alcanzado: beneficioCuenta >= plan.objetivoUsd,
-      }
-    : null;
-
   // Consistencia (fórmula oficial de Lucid): mayor beneficio de un día ÷ beneficio de la cuenta
   let consistencia: PlanProgress["consistencia"] = null;
   if (fase === 1 && plan.consistenciaPct) {
@@ -331,9 +321,33 @@ export function computePlanProgress(
       pct,
       max: plan.consistenciaPct,
       mejorDia,
-      ok: beneficioCuenta > 0 && pct <= plan.consistenciaPct,
+      // Como Lucid: el mejor día se compara con el 40 % del objetivo (o del beneficio, si ya es mayor)
+      ok: beneficioCuenta > 0 && mejorDia <= (plan.consistenciaPct / 100) * Math.max(beneficioCuenta, plan.objetivoUsd ?? 0) + 1e-9,
       beneficioNecesario: r2(mejorDia / (plan.consistenciaPct / 100)),
+      maxDiaSinSubir: 0,
     };
+  }
+
+  // Objetivo de la evaluación (fase 1). Lucid lo sube a mejor día ÷ consistencia si ese día
+  // supera el límite (p. ej. mejor día 680 $ con 40 % → objetivo 1.700 $ en vez de 1.250 $).
+  // En la fondeada manda la safezone.
+  let objetivo: PlanProgress["objetivo"] = null;
+  if (fase === 1 && plan.objetivoUsd) {
+    const base = plan.objetivoUsd;
+    const usdObj = r2(Math.max(base, consistencia?.beneficioNecesario ?? 0));
+    const restante = r2(Math.max(0, usdObj - beneficioCuenta));
+    objetivo = {
+      usd: usdObj,
+      base,
+      subidoPorConsistencia: usdObj > base + 1e-9,
+      r: r2(usdObj / riesgo),
+      beneficioCuenta,
+      restanteUsd: restante,
+      restanteR: r2(restante / riesgo),
+      pct: Math.max(0, Math.min(100, (beneficioCuenta / usdObj) * 100)),
+      alcanzado: beneficioCuenta >= usdObj,
+    };
+    if (consistencia) consistencia.maxDiaSinSubir = r2((consistencia.max / 100) * usdObj);
   }
 
   // Safezone (fase 2): saldo inicial + drawdown + 100. Al cerrar una sesión por encima,
