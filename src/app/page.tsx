@@ -944,20 +944,6 @@ export default function Home() {
           {activeTab === "dashboard" && (
             <div className="space-y-8 animate-fadeIn">
 
-              {/* Plan de trading (contador de la muestra, balas y objetivo) */}
-              <TradingPlanPanel
-                  plans={plans}
-                  tableMissing={plansTableMissing}
-                  accounts={activeAccounts}
-                  allAccounts={auditData.accounts}
-                  operations={auditData.operations}
-                  userId={selectedTraderId === "me" ? user.id : selectedTraderId}
-                  readOnly={isReadOnly}
-                  onPlansChanged={() => reloadPlans(selectedTraderId === "me" ? user.id : selectedTraderId)}
-                  compact
-                  onOpenFull={() => setActiveTab("guardian")}
-              />
-
               {/* KPI Cards */}
               <section className="space-y-3">
                 <div className="flex items-center justify-between">
@@ -989,6 +975,20 @@ export default function Home() {
 
                 <KpiCards stats={stats} compact />
               </section>
+
+              {/* Plan de trading (contador de la muestra, balas y objetivo) */}
+              <TradingPlanPanel
+                  plans={plans}
+                  tableMissing={plansTableMissing}
+                  accounts={activeAccounts}
+                  allAccounts={auditData.accounts}
+                  operations={auditData.operations}
+                  userId={selectedTraderId === "me" ? user.id : selectedTraderId}
+                  readOnly={isReadOnly}
+                  onPlansChanged={() => reloadPlans(selectedTraderId === "me" ? user.id : selectedTraderId)}
+                  compact
+                  onOpenFull={() => setActiveTab("guardian")}
+              />
             </div>
           )}
 
