@@ -49,6 +49,9 @@ function formatDateSpanish(dateStr: string): string {
   }
 }
 
+const usd = (n: number) =>
+  `$${n.toLocaleString("en-US", { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`;
+
 interface PropFirmGuardianProps {
   accounts: Account[];
   operations: Operation[];
@@ -445,7 +448,10 @@ export function PropFirmGuardian({
                       Regla de Consistencia ({currentAccountMetrics.consistency.thresholdPct}%)
                     </h4>
                     <span className="text-[11px] text-slate-400">
-                      Ningún día debe superar el {currentAccountMetrics.consistency.thresholdPct}% de las ganancias totales
+                      {currentAccountMetrics.consistency.raisesTarget
+                        ? `Si tu mejor día pasa de ${usd(currentAccountMetrics.consistency.maxDayProfit)}, Lucid sube el objetivo`
+                        : `Ningún día debe superar el ${currentAccountMetrics.consistency.thresholdPct}% de las ganancias totales`}
+                      {!currentAccountMetrics.rulesVerified && " · regla sin verificar"}
                     </span>
                   </div>
                 </div>
@@ -459,7 +465,9 @@ export function PropFirmGuardian({
                 >
                   {currentAccountMetrics.consistency.isConsistent
                     ? "✓ Consistente"
-                    : "⚠️ Requiere dilución"}
+                    : currentAccountMetrics.consistency.raisesTarget
+                      ? "⚠️ Objetivo subido"
+                      : "⚠️ Requiere dilución"}
                 </span>
               </div>
 
@@ -468,7 +476,9 @@ export function PropFirmGuardian({
                 <div className="flex justify-between text-xs">
                   <span className="text-slate-500">Peso del Mejor Día:</span>
                   <span className="font-mono font-bold text-slate-900 dark:text-slate-100">
-                    {currentAccountMetrics.consistency.consistencyPct.toFixed(1)}% / Máx {currentAccountMetrics.consistency.thresholdPct}%
+                    {currentAccountMetrics.consistency.raisesTarget
+                      ? `${usd(currentAccountMetrics.consistency.bestDayProfit)} / Máx ${usd(currentAccountMetrics.consistency.maxDayProfit)}`
+                      : `${currentAccountMetrics.consistency.consistencyPct.toFixed(1)}% / Máx ${currentAccountMetrics.consistency.thresholdPct}%`}
                   </span>
                 </div>
                 <div className="w-full bg-slate-200 dark:bg-slate-800 h-2.5 rounded-full overflow-hidden">
@@ -479,7 +489,7 @@ export function PropFirmGuardian({
                         : "bg-amber-500"
                     }`}
                     style={{
-                      width: `${Math.min(100, (currentAccountMetrics.consistency.consistencyPct / currentAccountMetrics.consistency.thresholdPct) * 100)}%`,
+                      width: `${currentAccountMetrics.consistency.maxDayProfit > 0 ? Math.min(100, (currentAccountMetrics.consistency.bestDayProfit / currentAccountMetrics.consistency.maxDayProfit) * 100) : 0}%`,
                     }}
                   />
                 </div>
@@ -498,7 +508,7 @@ export function PropFirmGuardian({
 
                 <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/60 dark:border-slate-800">
                   <div className="text-[10px] uppercase font-semibold text-slate-400">
-                    Ganancia Total Acumulada
+                    {currentAccountMetrics.consistency.raisesTarget ? "Beneficio de la Cuenta" : "Ganancia Total Acumulada"}
                   </div>
                   <div className="text-base font-bold font-mono text-slate-800 dark:text-slate-200 mt-0.5">
                     ${currentAccountMetrics.consistency.totalProfit.toLocaleString("en-US", { minimumFractionDigits: 2 })}
@@ -507,7 +517,14 @@ export function PropFirmGuardian({
               </div>
 
               {/* Consejo si no es consistente */}
-              {!currentAccountMetrics.consistency.isConsistent && (
+              {!currentAccountMetrics.consistency.isConsistent && currentAccountMetrics.consistency.raisesTarget && (
+                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/20 text-xs text-amber-800 dark:text-amber-300 leading-relaxed">
+                  <strong>Objetivo subido:</strong> con un mejor día de {usd(currentAccountMetrics.consistency.bestDayProfit)}, Lucid sube el
+                  objetivo a <strong>{usd(currentAccountMetrics.evaluation.profitTarget)}</strong>. Te faltan{" "}
+                  <strong>{usd(currentAccountMetrics.evaluation.remainingToTarget)}</strong> para aprobar.
+                </div>
+              )}
+              {!currentAccountMetrics.consistency.isConsistent && !currentAccountMetrics.consistency.raisesTarget && (
                 <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/20 text-xs text-amber-800 dark:text-amber-300 leading-relaxed">
                   <strong>Acción requerida:</strong> Tu mejor día representa el{" "}
                   {currentAccountMetrics.consistency.consistencyPct.toFixed(1)}% del profit total.
@@ -535,7 +552,9 @@ export function PropFirmGuardian({
                         Elegibilidad de Retiros (Payout Tracker)
                       </h4>
                       <span className="text-[11px] text-slate-400">
-                        Apex Performance Account (PA)
+                        {currentAccountMetrics.firm === "Apex"
+                          ? "Apex Performance Account (PA)"
+                          : `Cuenta fondeada ${currentAccountMetrics.firm ?? ""} · reglas de retiro sin verificar`}
                       </span>
                     </div>
                   </div>
@@ -613,7 +632,7 @@ export function PropFirmGuardian({
                       <div className="h-4 w-4 rounded-full border border-slate-300 dark:border-slate-600 shrink-0" />
                     )}
                     <span className="text-slate-700 dark:text-slate-300">
-                      Cumple regla de consistencia del 30%
+                      Cumple regla de consistencia del {currentAccountMetrics.consistency.thresholdPct}%
                     </span>
                   </div>
                 </div>

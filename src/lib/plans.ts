@@ -1,7 +1,7 @@
 import { createClient } from "@/lib/supabase/client";
 import { isAccountBurned, type Account, type Operation } from "./operations";
 import { currentTradingDayKey, tradingDayKey } from "./trading-day";
-import { detectPropFirm, getDefaultDrawdownMax, getTrailingLockLevel } from "./account-rules";
+import { LUCID_25K_EVAL, detectPropFirm, getDefaultDrawdownMax, getTrailingLockLevel } from "./account-rules";
 
 // ─── Tipos ──────────────────────────────────────────────────────────────────
 
@@ -48,8 +48,8 @@ export const PLAN_PRESET: Omit<TradingPlan, "id" | "userId" | "asignaciones"> = 
   riesgoPorOperacion: 100,
   toleranciaUsd: 5,
   muestraOperaciones: 10,
-  objetivoUsd: 1250,
-  consistenciaPct: 40,
+  objetivoUsd: LUCID_25K_EVAL.objetivoUsd,
+  consistenciaPct: LUCID_25K_EVAL.consistenciaPct,
   maxOpsDia: null,
   setup: "Da Vinci",
   reglas: "Sin entradas en la apertura de NY (15:15–15:45 Madrid) ni ±15 min alrededor de noticias de EE. UU.",

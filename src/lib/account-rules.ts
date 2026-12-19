@@ -85,3 +85,39 @@ export function accountDisplayName(accountId: string, alias?: string | null, bro
   if (!firm || base.toLowerCase().startsWith(firm.toLowerCase())) return base;
   return `${firm} · ${base}`;
 }
+
+/** Reglas de una cuenta según la empresa, el tamaño y la fase. */
+export interface FirmRules {
+  objetivoUsd: number;
+  consistenciaPct: number;
+  /** Límite de pérdida diaria; null = no lo sabemos y se estima a partir del drawdown. */
+  perdidaDiariaUsd: number | null;
+  /** true = el mejor día se compara con el objetivo y, si se pasa, la empresa sube el objetivo (Lucid). */
+  consistenciaSubeObjetivo: boolean;
+  /** true = confirmado con el panel de la empresa. false = valor por defecto sin confirmar. */
+  verificado: boolean;
+}
+
+/** LucidFlex 25k en evaluación, confirmado con el panel de Lucid el 18 dic 2026. */
+export const LUCID_25K_EVAL: FirmRules = {
+  objetivoUsd: 1250,
+  consistenciaPct: 40,
+  perdidaDiariaUsd: 600,
+  consistenciaSubeObjetivo: true,
+  verificado: true,
+};
+
+/**
+ * Reglas de la cuenta. Solo está confirmada la evaluación Lucid de 25k; el resto usa valores
+ * por defecto, marcados como sin verificar, hasta tener una captura del panel.
+ */
+export function getFirmRules(firm: string | null, saldoInicial: number, fondeada: boolean): FirmRules {
+  if (firm === "Lucid" && saldoInicial === 25000 && !fondeada) return LUCID_25K_EVAL;
+  return {
+    objetivoUsd: getDefaultProfitTarget(saldoInicial),
+    consistenciaPct: firm === "Lucid" ? 40 : 30,
+    perdidaDiariaUsd: null,
+    consistenciaSubeObjetivo: false,
+    verificado: false,
+  };
+}

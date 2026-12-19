@@ -1,9 +1,12 @@
 import type { Account, Operation } from "@/lib/operations";
-import { getDefaultDrawdownMax, getDefaultProfitTarget } from "./account-rules";
+import { detectPropFirm, getDefaultDrawdownMax, getFirmRules } from "./account-rules";
 import { tradingDayKey, currentTradingDayKey } from "./trading-day";
 
 export interface AccountRiskMetrics {
   accountId: string;
+  firm: string | null;
+  /** false = reglas por defecto, sin confirmar con el panel de la empresa */
+  rulesVerified: boolean;
   alias: string;
   tipo: "evaluacion" | "fondeada" | string;
   balance: number;
@@ -27,6 +30,10 @@ export interface AccountRiskMetrics {
     thresholdPct: number;
     isConsistent: boolean;
     additionalProfitNeeded: number;
+    /** Lucid: pasarse del límite no suspende, sube el objetivo de la evaluación */
+    raisesTarget: boolean;
+    /** Máximo que puede ganar un día sin pasarse del límite (USD) */
+    maxDayProfit: number;
   };
 
   // Reglas de Payout (Cuentas Fondeadas / PA)
@@ -73,6 +80,14 @@ export function calculateAccountRiskMetrics(
   const balanceInicial = account.balanceInicial || 50000;
   const drawdownMax = account.reglas?.drawdownMax || getDefaultDrawdownMax(balanceInicial);
 
+  const isFunded =
+    account.tipo?.toLowerCase().includes("fond") ||
+    account.tipo?.toLowerCase() === "pa" ||
+    account.id.startsWith("PA");
+
+  const firm = detectPropFirm(account.id, account.broker);
+  const rules = getFirmRules(firm, balanceInicial, isFunded);
+
   // 1. Nivel de Liquidación y Distancia al Drawdown
   let nivelLiquidacion = account.nivelLiquidacion;
   if (nivelLiquidacion == null) {
@@ -102,16 +117,18 @@ export function calculateAccountRiskMetrics(
 
   // 2. Pérdida Diaria (Daily Loss Limit)
   const pnlDia = account.pnlDia || 0;
-  const dailyLossLimit = account.reglas?.drawdownMax
-    ? Math.round(account.reglas.drawdownMax * 0.4) // Por defecto el 40% del drawdown total
-    : 1000;
+  const dailyLossLimit =
+    rules.perdidaDiariaUsd ??
+    (account.reglas?.drawdownMax
+      ? Math.round(account.reglas.drawdownMax * 0.4) // Por defecto el 40% del drawdown total
+      : 1000);
 
   const isDailyLossExceeded = pnlDia < 0 && Math.abs(pnlDia) >= dailyLossLimit;
   const dailyLossUsagePct = pnlDia < 0 ? Math.min(100, (Math.abs(pnlDia) / dailyLossLimit) * 100) : 0;
 
   // 3. Agrupar trades de esta cuenta por día para consistencia y días de operativa
   const accountOps = operations.filter(
-    (op) => !op.cuentaId || op.cuentaId === account.id
+    (op) => op.cuentaId === account.id || (!op.cuentaId && !rules.consistenciaSubeObjetivo)
   );
 
   const dailyPnlMap: Record<string, number> = {};
@@ -142,25 +159,25 @@ export function calculateAccountRiskMetrics(
     }
   });
 
-  const thresholdPct = account.reglas?.reglaConsistenciaPct || 30; // 30% regla Apex
-  const consistencyPct = totalProfit > 0 ? (bestDayProfit / totalProfit) * 100 : 0;
-  const isConsistent = totalProfit === 0 || consistencyPct <= thresholdPct;
+  const thresholdPct = account.reglas?.reglaConsistenciaPct || rules.consistenciaPct;
+  const baseTarget = account.reglas?.objetivoBeneficio || rules.objetivoUsd;
+  const currentProfit = Math.max(0, balance - balanceInicial);
+  const raisesTarget = rules.consistenciaSubeObjetivo;
 
-  // ¿Cuánto profit adicional en otros días se necesita para que el mejor día sea <= 30%?
-  // bestDay / (totalProfit + X) = thresholdPct / 100
-  // totalProfit + X = bestDay / (thresholdPct / 100)
-  // X = (bestDay / (thresholdPct / 100)) - totalProfit
-  const additionalProfitNeeded =
-    !isConsistent && thresholdPct > 0
-      ? Math.max(0, (bestDayProfit / (thresholdPct / 100)) - totalProfit)
-      : 0;
+  // Lucid mide contra el beneficio real de la cuenta; el resto, contra la suma de días positivos.
+  if (raisesTarget) totalProfit = currentProfit;
+  const consistencyPct = totalProfit > 0 ? (bestDayProfit / totalProfit) * 100 : 0;
+  // Lucid da la regla por cumplida si el mejor día cabe en el % del objetivo (o del beneficio, si es mayor).
+  const maxDayProfit =
+    (thresholdPct / 100) * (raisesTarget ? Math.max(totalProfit, baseTarget) : totalProfit);
+  const isConsistent = bestDayProfit <= maxDayProfit + 1e-9;
+
+  // Beneficio que falta para que el mejor día vuelva a estar dentro del límite
+  const additionalProfitNeeded = isConsistent
+    ? 0
+    : Math.max(0, bestDayProfit / (thresholdPct / 100) - totalProfit);
 
   // 4. Reglas de Payout (Cuentas Fondeadas / PA)
-  const isFunded =
-    account.tipo?.toLowerCase().includes("fond") ||
-    account.tipo?.toLowerCase() === "pa" ||
-    account.id.startsWith("PA");
-
   // Apex Safety Threshold = SaldoInicial + DrawdownMax + 100
   const safetyThreshold = balanceInicial + drawdownMax + 100;
   const withdrawableAmount = isFunded
@@ -175,8 +192,9 @@ export function calculateAccountRiskMetrics(
 
   // 5. Reglas de Evaluación y Control de Tiempo
   const isEvaluation = !isFunded;
-  const profitTarget = account.reglas?.objetivoBeneficio || getDefaultProfitTarget(balanceInicial);
-  const currentProfit = Math.max(0, balance - balanceInicial);
+  const profitTarget = raisesTarget
+    ? Math.max(baseTarget, bestDayProfit / (thresholdPct / 100))
+    : baseTarget;
   const progressPct = Math.min(100, Math.max(0, (currentProfit / profitTarget) * 100));
   const remainingToTarget = Math.max(0, profitTarget - currentProfit);
   const isTargetReached = currentProfit >= profitTarget;
@@ -227,6 +245,8 @@ export function calculateAccountRiskMetrics(
 
   return {
     accountId: account.id,
+    firm,
+    rulesVerified: rules.verificado,
     alias: account.alias || account.nombre || account.id,
     tipo: isFunded ? "fondeada" : "evaluacion",
     balance,
@@ -248,6 +268,8 @@ export function calculateAccountRiskMetrics(
       thresholdPct,
       isConsistent,
       additionalProfitNeeded,
+      raisesTarget,
+      maxDayProfit,
     },
     payout: {
       isFunded,

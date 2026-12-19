@@ -1008,7 +1008,7 @@ export default function Home() {
                         </span>
                       </div>
                       <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                        Supervisa el colchón restante antes de liquidación, límite de pérdida diaria y regla de consistencia del 30%.
+                        Supervisa el colchón restante antes de liquidación, límite de pérdida diaria y regla de consistencia.
                       </p>
                     </div>
                   </div>
@@ -1225,7 +1225,7 @@ export default function Home() {
                     <span>Guardián de Cuentas de Fondeo (Prop Firm Tracker)</span>
                   </h2>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    Termómetros de trailing drawdown, monitor de regla de consistencia del 30% y calculadora de retiros
+                    Termómetros de trailing drawdown, monitor de regla de consistencia y calculadora de retiros
                   </p>
                 </div>
                 <button
