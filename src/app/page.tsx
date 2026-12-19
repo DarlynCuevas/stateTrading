@@ -982,6 +982,7 @@ export default function Home() {
                   tableMissing={plansTableMissing}
                   accounts={activeAccounts}
                   allAccounts={auditData.accounts}
+                  selectedAccountId={selectedAccount === "active" || selectedAccount === "all" ? undefined : selectedAccount}
                   operations={auditData.operations}
                   userId={selectedTraderId === "me" ? user.id : selectedTraderId}
                   readOnly={isReadOnly}
@@ -1012,6 +1013,7 @@ export default function Home() {
                   tableMissing={plansTableMissing}
                   accounts={activeAccounts}
                   allAccounts={auditData.accounts}
+                  selectedAccountId={selectedAccount === "active" || selectedAccount === "all" ? undefined : selectedAccount}
                   operations={auditData.operations}
                   userId={selectedTraderId === "me" ? user.id : selectedTraderId}
                   readOnly={isReadOnly}

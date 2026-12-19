@@ -586,6 +586,7 @@ interface TradingPlanPanelProps {
   tableMissing: boolean;
   accounts: Account[]; // cuentas activas
   allAccounts: Account[];
+  selectedAccountId?: string; // una cuenta concreta; sin valor, todas
   operations: Operation[];
   userId: string;
   readOnly?: boolean;
@@ -599,6 +600,7 @@ export function TradingPlanPanel({
   tableMissing,
   accounts,
   allAccounts,
+  selectedAccountId,
   operations,
   userId,
   readOnly,
@@ -617,19 +619,28 @@ export function TradingPlanPanel({
   const attempts = React.useMemo(() => listAttempts(plans, allAccounts, operations), [plans, allAccounts, operations]);
   const stats = React.useMemo(() => computePlanStats(attempts), [attempts]);
 
-  // Una tarjeta por cuenta asignada (solo cuentas existentes; los resets archivados van al historial)
+  // Con una cuenta elegida, solo la suya. Si no, una tarjeta por cuenta asignada (solo cuentas existentes; los resets archivados van al historial)
   const cards = React.useMemo(
     () =>
       attempts
-        .filter((at) => at.reset === null && accountMap[at.assignment.accountId])
+        .filter((at) =>
+          selectedAccountId
+            ? at.assignment.accountId === selectedAccountId
+            : at.reset === null && accountMap[at.assignment.accountId]
+        )
         .map((at) => ({ key: at.key, plan: at.plan, account: at.account!, progress: at.progress, attempt: at })),
-    [attempts, accountMap]
+    [attempts, accountMap, selectedAccountId]
   );
 
   // Evaluaciones aprobadas con su cuenta fondeada ya sincronizada: proponer la fase 2
   const offers = React.useMemo(
-    () => (readOnly ? [] : findPhase2Offers(plans, allAccounts, operations)),
-    [plans, allAccounts, operations, readOnly]
+    () =>
+      readOnly
+        ? []
+        : findPhase2Offers(plans, allAccounts, operations).filter(
+            (o) => !selectedAccountId || o.desde.id === selectedAccountId || o.hacia.id === selectedAccountId
+          ),
+    [plans, allAccounts, operations, readOnly, selectedAccountId]
   );
   const [offerError, setOfferError] = React.useState<string | null>(null);
 
@@ -650,7 +661,7 @@ export function TradingPlanPanel({
   // La fondeada con la safezone creada sigue a la vista: se sigue operando en ella.
   const continuadas = new Set(plans.flatMap((p) => p.asignaciones.map((a) => a.vieneDe).filter(Boolean)));
   const terminada = (c: (typeof cards)[number]) =>
-    c.attempt.resultado === "quemada" || continuadas.has(c.account.id);
+    !selectedAccountId && (c.attempt.resultado === "quemada" || continuadas.has(c.account.id));
   const visibleCards = cards.filter((c) => !terminada(c));
   const finishedCards = cards.filter(terminada);
 
@@ -711,7 +722,28 @@ export function TradingPlanPanel({
     );
   }
 
+  const noPlanBox = selectedAccountId && plans.length > 0 && cards.length === 0 && (
+    <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 p-4 text-xs text-slate-500 dark:text-slate-400 flex items-center justify-center gap-3 flex-wrap">
+      <span>
+        <strong>{accountMap[selectedAccountId]?.nombre || selectedAccountId}</strong> no sigue ningún plan.
+      </span>
+      {compact && !readOnly && (
+        <button onClick={onOpenFull} className="font-semibold text-indigo-500 hover:text-indigo-600 cursor-pointer">
+          Ver mis planes
+        </button>
+      )}
+    </div>
+  );
+
   if (compact) {
+    if (noPlanBox) {
+      return (
+        <div className="space-y-3">
+          {offersBox}
+          {noPlanBox}
+        </div>
+      );
+    }
     if (visibleCards.length === 0 && !offersBox) {
       if (readOnly) return null;
       return (
@@ -786,13 +818,14 @@ export function TradingPlanPanel({
         </div>
       )}
 
-      {plans.length > 0 && cards.length === 0 && (
+      {!selectedAccountId && plans.length > 0 && cards.length === 0 && (
         <p className="text-xs text-slate-500 dark:text-slate-400">Asigna una cuenta a un plan (botón editar) para ver su progreso.</p>
       )}
 
       {attempts.length > 0 && <PlanStatsPanel stats={stats} attempts={attempts} />}
 
       {offersBox}
+      {noPlanBox}
 
       {visibleCards.map((c) => (
         <PlanProgressCard key={c.key} plan={c.plan} account={c.account} progress={c.progress} attempt={c.attempt} />
