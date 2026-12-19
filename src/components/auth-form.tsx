@@ -7,7 +7,6 @@ import {
   Mail,
   Lock,
   LogIn,
-  UserPlus,
   AlertCircle,
   Loader2,
   Eye,
@@ -22,7 +21,7 @@ interface AuthFormProps {
 }
 
 export function AuthForm({ onAuthenticated }: AuthFormProps) {
-  const [mode, setMode] = React.useState<"login" | "register" | "forgot">("login");
+  const [mode, setMode] = React.useState<"login" | "forgot">("login");
   const [email, setEmail] = React.useState("");
   const [password, setPassword] = React.useState("");
   const [showPassword, setShowPassword] = React.useState(false);
@@ -48,27 +47,6 @@ export function AuthForm({ onAuthenticated }: AuthFormProps) {
           setError(translateAuthError(error.message));
         } else {
           onAuthenticated();
-        }
-      } else if (mode === "register") {
-        const { error } = await supabase.auth.signUp({
-          email,
-          password,
-        });
-        if (error) {
-          setError(translateAuthError(error.message));
-        } else {
-          setSuccessMessage("¡Cuenta creada! Iniciando sesión...");
-          // Intentar login automático después del registro
-          const { error: loginError } = await supabase.auth.signInWithPassword({
-            email,
-            password,
-          });
-          if (loginError) {
-            setSuccessMessage("¡Cuenta creada! Revisa tu correo para verificar y luego inicia sesión.");
-            setMode("login");
-          } else {
-            onAuthenticated();
-          }
         }
       } else if (mode === "forgot") {
         const redirectTo = typeof window !== "undefined"
@@ -127,46 +105,7 @@ export function AuthForm({ onAuthenticated }: AuthFormProps) {
               </button>
               <span className="text-xs font-bold text-slate-400">Recuperación</span>
             </div>
-          ) : (
-            <div className="flex border-b border-slate-100 dark:border-slate-800">
-              <button
-                type="button"
-                onClick={() => {
-                  setMode("login");
-                  setError(null);
-                  setSuccessMessage(null);
-                }}
-                className={`flex-1 py-3.5 text-xs font-semibold tracking-wide transition-all ${
-                  mode === "login"
-                    ? "text-emerald-600 dark:text-emerald-400 border-b-2 border-emerald-500 bg-emerald-500/5"
-                    : "text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-300"
-                }`}
-              >
-                <span className="flex items-center justify-center gap-1.5">
-                  <LogIn className="h-3.5 w-3.5" />
-                  Iniciar Sesión
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMode("register");
-                  setError(null);
-                  setSuccessMessage(null);
-                }}
-                className={`flex-1 py-3.5 text-xs font-semibold tracking-wide transition-all ${
-                  mode === "register"
-                    ? "text-emerald-600 dark:text-emerald-400 border-b-2 border-emerald-500 bg-emerald-500/5"
-                    : "text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-300"
-                }`}
-              >
-                <span className="flex items-center justify-center gap-1.5">
-                  <UserPlus className="h-3.5 w-3.5" />
-                  Crear Cuenta
-                </span>
-              </button>
-            </div>
-          )}
+          ) : null}
 
           {/* Form */}
           <form onSubmit={handleSubmit} className="p-6 space-y-4">
@@ -230,10 +169,10 @@ export function AuthForm({ onAuthenticated }: AuthFormProps) {
                     type={showPassword ? "text" : "password"}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    placeholder={mode === "register" ? "Mínimo 6 caracteres" : "••••••••"}
+                    placeholder="••••••••"
                     required
                     minLength={6}
-                    autoComplete={mode === "register" ? "new-password" : "current-password"}
+                    autoComplete="current-password"
                     className="w-full pl-10 pr-11 py-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/40 focus:border-emerald-500 transition-all"
                   />
                   <button
@@ -280,8 +219,6 @@ export function AuthForm({ onAuthenticated }: AuthFormProps) {
                   <span>
                     {mode === "login"
                       ? "Iniciando..."
-                      : mode === "register"
-                      ? "Creando cuenta..."
                       : "Enviando enlace..."}
                   </span>
                 </>
@@ -289,16 +226,12 @@ export function AuthForm({ onAuthenticated }: AuthFormProps) {
                 <>
                   {mode === "login" ? (
                     <LogIn className="h-4 w-4" />
-                  ) : mode === "register" ? (
-                    <UserPlus className="h-4 w-4" />
                   ) : (
                     <KeyRound className="h-4 w-4" />
                   )}
                   <span>
                     {mode === "login"
                       ? "Iniciar Sesión"
-                      : mode === "register"
-                      ? "Crear Cuenta"
                       : "Enviar enlace de recuperación"}
                   </span>
                 </>
@@ -310,9 +243,7 @@ export function AuthForm({ onAuthenticated }: AuthFormProps) {
           <div className="px-6 pb-5">
             <p className="text-center text-[11px] text-slate-400 dark:text-slate-500">
               {mode === "login"
-                ? "¿No tienes cuenta? Pulsa \"Crear Cuenta\" arriba"
-                : mode === "register"
-                ? "¿Ya tienes cuenta? Pulsa \"Iniciar Sesión\" arriba"
+                ? "Acceso solo para el equipo"
                 : "¿Te acordaste? Pulsa \"Volver a Iniciar Sesión\" arriba"}
             </p>
           </div>

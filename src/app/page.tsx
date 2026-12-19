@@ -19,7 +19,6 @@ import {
   generateHourlyPerformance,
 } from "@/lib/core-logic";
 import { Operation, Account, isAccountBurned } from "@/lib/operations";
-import { tradingDayKey, currentTradingDayKey } from "@/lib/trading-day";
 import {
   getTeamMembers,
   loadUserDataFromSupabase,
@@ -32,29 +31,23 @@ import {
   LayoutDashboard,
   TrendingUp,
   FileSpreadsheet,
-  ArrowRight,
-  CalendarDays,
   LogOut,
   Loader2,
   Wallet,
   Users,
-  CloudUpload,
-  RefreshCw,
   KeyRound,
   Download,
-  ShieldAlert,
   ShieldCheck,
   Flame,
   Eye,
   Receipt,
-  Newspaper,
 } from "lucide-react";
 import { SyncDesktopModal } from "@/components/sync-desktop-modal";
 import { ChangePasswordModal } from "@/components/change-password-modal";
 import { AccountsManager } from "@/components/accounts-manager";
 import { PropFirmGuardian } from "@/components/prop-firm-guardian";
+import { SyncStatus } from "@/components/sync-status";
 import { EconomicNewsPill } from "@/components/economic-news-pill";
-import { PreMarketRoutine } from "@/components/pre-market-routine";
 import { SweetSpotHeatmap } from "@/components/sweet-spot-heatmap";
 import { ExpensesManager } from "@/components/expenses-manager";
 import { NewsSection } from "@/components/news-section";
@@ -373,7 +366,7 @@ export default function Home() {
 
   // ─── Tab activo ───────────────────────────────────────────────────
   const [activeTab, setActiveTab] = React.useState<
-    "dashboard" | "guardian" | "review" | "calendar" | "table" | "accounts" | "expenses" | "news"
+    "dashboard" | "guardian" | "table" | "review" | "expenses" | "news"
   >("dashboard");
 
   // ─── Verificar sesión al montar + escuchar cambios ────────────────
@@ -488,20 +481,6 @@ export default function Home() {
 
     return { total, byAccount };
   }, [filteredOps]);
-
-  // ─── Operaciones y PnL de Hoy (para el Pre-Mercado & Rutina) ─────
-  // Día de trading de futuros (00:00–23:00 Madrid), no la fecha UTC
-  const todayDateStr = currentTradingDayKey();
-  const todayOps = React.useMemo(() => {
-    return filteredOps.filter((op) => {
-      const time = op.closeTime || op.openTime;
-      return time && tradingDayKey(time) === todayDateStr;
-    });
-  }, [filteredOps, todayDateStr]);
-
-  const todayPnl = React.useMemo(() => {
-    return todayOps.reduce((sum, op) => sum + (op.netPnl ?? op.pnl ?? 0), 0);
-  }, [todayOps]);
 
   // ─── Auth loading ─────────────────────────────────────────────────
   if (authChecking) {
@@ -650,49 +629,31 @@ export default function Home() {
               [
                 {
                   id: "dashboard",
-                  label: "Dashboard & KPIs",
+                  label: "Inicio",
                   Icon: LayoutDashboard,
                   color: "text-emerald-500",
                 },
                 {
                   id: "guardian",
-                  label: "Guardián de Fondeo",
+                  label: "Plan y cuentas",
                   Icon: ShieldCheck,
                   color: "text-cyan-500",
                 },
                 {
-                  id: "review",
-                  label: "Resumen Semanal & Mensual",
-                  Icon: TrendingUp,
-                  color: "text-emerald-500",
-                },
-                {
-                  id: "calendar",
-                  label: "Profit Calendar",
-                  Icon: CalendarDays,
-                  color: "text-amber-500",
-                },
-                {
                   id: "table",
-                  label: "Diario de Operaciones",
+                  label: "Diario",
                   Icon: FileSpreadsheet,
                   color: "text-emerald-500",
                 },
                 {
-                  id: "news",
-                  label: "Noticias & Mercado",
-                  Icon: Newspaper,
-                  color: "text-blue-500",
-                },
-                {
-                  id: "accounts",
-                  label: "Historial de Cuentas",
-                  Icon: ShieldAlert,
-                  color: "text-rose-500",
+                  id: "review",
+                  label: "Estadísticas",
+                  Icon: TrendingUp,
+                  color: "text-emerald-500",
                 },
                 {
                   id: "expenses",
-                  label: "Gastos & Rentabilidad",
+                  label: "Gastos",
                   Icon: Receipt,
                   color: "text-amber-500",
                 },
@@ -714,11 +675,6 @@ export default function Home() {
                 {id === "table" && parsedTrades.length > 0 && (
                   <span className="ml-auto px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
                     {parsedTrades.length}
-                  </span>
-                )}
-                {id === "accounts" && inactiveAccounts.length > 0 && (
-                  <span className="ml-auto px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-rose-500/10 text-rose-600 dark:text-rose-400">
-                    {inactiveAccounts.length}
                   </span>
                 )}
               </button>
@@ -895,6 +851,12 @@ export default function Home() {
                 </optgroup>
               )}
             </select>
+            <SyncStatus
+              key={selectedTraderId}
+              userId={selectedTraderId === "me" ? user.id : selectedTraderId}
+              onOpenSync={isReadOnly ? undefined : () => setShowSyncModal(true)}
+              onNewSync={handleRefreshData}
+            />
             <EconomicNewsPill onOpenFullNews={() => setActiveTab("news")} />
             <ThemeToggle />
             <button
@@ -953,7 +915,7 @@ export default function Home() {
 
           {/* Mobile tabs */}
           <div className="flex md:hidden border-b border-slate-200 dark:border-slate-800 pb-2 gap-4 text-xs font-semibold overflow-x-auto">
-            {(["dashboard", "guardian", "review", "calendar", "table", "news", "accounts", "expenses"] as const).map(
+            {(["dashboard", "guardian", "table", "review", "expenses"] as const).map(
               (tab) => (
                 <button
                   key={tab}
@@ -964,19 +926,15 @@ export default function Home() {
                       : "border-transparent text-slate-500"
                   }`}
                 >
-                  {tab === "guardian"
-                    ? "Guardián"
-                    : tab === "review"
-                    ? "Resumen"
-                    : tab === "table"
-                      ? `Diario (${parsedTrades.length})`
-                      : tab === "news"
-                        ? "Noticias"
-                        : tab === "accounts"
-                          ? `Cuentas (${inactiveAccounts.length})`
-                          : tab === "expenses"
-                            ? "Gastos & ROI"
-                            : tab.charAt(0).toUpperCase() + tab.slice(1)}
+                  {
+                    {
+                      dashboard: "Inicio",
+                      guardian: "Plan y cuentas",
+                      table: `Diario (${parsedTrades.length})`,
+                      review: "Estadísticas",
+                      expenses: "Gastos",
+                    }[tab]
+                  }
                 </button>
               ),
             )}
@@ -985,42 +943,6 @@ export default function Home() {
           {/* ─── TAB: DASHBOARD ─── */}
           {activeTab === "dashboard" && (
             <div className="space-y-8 animate-fadeIn">
-
-              {/* Rutina Pre-Mercado & Plan del Día */}
-              {!isReadOnly && (
-                <PreMarketRoutine todayOperations={todayOps} todayPnl={todayPnl} />
-              )}
-
-              {/* Mini Widget Guardián de Fondeo */}
-              {activeAccounts.length > 0 && (
-                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                  <div className="flex items-center gap-3.5">
-                    <div className="h-10 w-10 rounded-xl bg-emerald-500/10 text-emerald-500 flex items-center justify-center shrink-0">
-                      <ShieldCheck className="h-5 w-5" />
-                    </div>
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                          Guardián de Fondeo & Trailing Drawdown
-                        </span>
-                        <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-bold">
-                          {activeAccounts.length} cuentas activas
-                        </span>
-                      </div>
-                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                        Supervisa el colchón restante antes de liquidación, límite de pérdida diaria y regla de consistencia.
-                      </p>
-                    </div>
-                  </div>
-                  <button
-                    onClick={() => setActiveTab("guardian")}
-                    className="px-4 py-2 rounded-xl text-xs font-bold bg-slate-100 hover:bg-emerald-500 hover:text-white dark:bg-slate-800 dark:hover:bg-emerald-500 dark:hover:text-white text-slate-700 dark:text-slate-200 transition-all flex items-center gap-1.5 shrink-0 self-start sm:self-auto shadow-sm cursor-pointer"
-                  >
-                    <span>Abrir Guardián</span>
-                    <ArrowRight className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              )}
 
               {/* Plan de trading (contador de la muestra, balas y objetivo) */}
               <TradingPlanPanel
@@ -1040,10 +962,7 @@ export default function Home() {
               <section className="space-y-3">
                 <div className="flex items-center justify-between">
                   <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-                    <span className="flex h-5 w-5 items-center justify-center rounded-full bg-emerald-500/10 text-emerald-500 text-xs font-bold">
-                      1
-                    </span>
-                    <span>Métricas Clave de Rendimiento (KPIs)</span>
+                    <span>Resultados</span>
                   </h2>
                   <span className="text-xs text-slate-500 dark:text-slate-400 font-medium hidden sm:inline">
                     {selectedAccount === "all"
@@ -1068,149 +987,7 @@ export default function Home() {
                     </div>
                   )}
 
-                <KpiCards stats={stats} />
-              </section>
-
-              {/* Resumen semanal por cuenta */}
-              {selectedAccount === "all" && activeAccounts.length > 1 && (
-                <section className="space-y-3">
-                  <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-                    <span className="flex h-5 w-5 items-center justify-center rounded-full bg-indigo-500/10 text-indigo-500 text-xs font-bold">
-                      ★
-                    </span>
-                    <span>Resumen Esta Semana por Cuenta Activa</span>
-                  </h2>
-                  <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3">
-                    {activeAccounts.map((cuenta) => {
-                      const pnl = weekSummary.byAccount[cuenta.id] ?? 0;
-                      return (
-                        <button
-                          key={cuenta.id}
-                          onClick={() => setSelectedAccount(cuenta.id)}
-                          className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-sm text-left hover:border-emerald-400 transition-all"
-                        >
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400 font-medium truncate mb-1">
-                            {cuenta.nombre ?? cuenta.id}
-                          </div>
-                          <div
-                            className={`text-lg font-bold font-mono ${pnl >= 0 ? "text-emerald-500" : "text-rose-500"}`}
-                          >
-                            {pnl >= 0 ? "+" : ""}
-                            {pnl.toLocaleString("en-US", {
-                              minimumFractionDigits: 2,
-                              maximumFractionDigits: 2,
-                              style: "currency",
-                              currency: "USD",
-                            })}
-                          </div>
-                          <div className="text-[10px] text-slate-400 mt-0.5">
-                            Balance: {cuenta.balance.toLocaleString("en-US", {
-                              style: "currency",
-                              currency: "USD",
-                              minimumFractionDigits: 2,
-                            })}
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </section>
-              )}
-
-              {/* Period Review */}
-              <section className="space-y-3 pt-2">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-                    <span className="flex h-5 w-5 items-center justify-center rounded-full bg-emerald-500/10 text-emerald-500 text-xs font-bold">
-                      2
-                    </span>
-                    <span>Resumen Semanal & Mensual</span>
-                  </h2>
-                  <button
-                    onClick={() => setActiveTab("review")}
-                    className="text-xs font-medium text-emerald-500 hover:text-emerald-600 flex items-center gap-1 transition-colors cursor-pointer"
-                  >
-                    <span>Pantalla completa</span>
-                    <ArrowRight className="h-3 w-3" />
-                  </button>
-                </div>
-                <PeriodReview trades={parsedTrades} />
-              </section>
-
-              {/* Overtrading */}
-              <section className="space-y-3 pt-2">
-                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-                  <span className="flex h-5 w-5 items-center justify-center rounded-full bg-rose-500/10 text-rose-500 text-xs font-bold">
-                    3
-                  </span>
-                  <span>Detección de Sobreoperativa & Holding Time</span>
-                </h2>
-                <OvertradingAnalysis trades={parsedTrades} />
-              </section>
-
-              {/* Profit Calendar */}
-              <section className="space-y-3 pt-2">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-                    <span className="flex h-5 w-5 items-center justify-center rounded-full bg-amber-500/10 text-amber-500 text-xs font-bold">
-                      4
-                    </span>
-                    <span>Profit Calendar</span>
-                  </h2>
-                  <button
-                    onClick={() => setActiveTab("calendar")}
-                    className="text-xs font-medium text-amber-500 hover:text-amber-600 flex items-center gap-1 transition-colors cursor-pointer"
-                  >
-                    <span>Vista completa</span>
-                    <ArrowRight className="h-3 w-3" />
-                  </button>
-                </div>
-                <ProfitCalendar trades={parsedTrades} />
-              </section>
-
-              {/* Charts */}
-              <section className="space-y-3 pt-2">
-                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-                  <span className="flex h-5 w-5 items-center justify-center rounded-full bg-blue-500/10 text-blue-500 text-xs font-bold">
-                    5
-                  </span>
-                  <span>Visualización Gráfica y Tendencias</span>
-                </h2>
-                <PerformanceCharts
-                  equityData={equityData}
-                  dailyData={dailyData}
-                  symbolData={symbolData}
-                  pnlDistribution={pnlDistribution}
-                  hourlyData={hourlyData}
-                  initialBalance={realInitialBalance}
-                  currentBalance={realBalance}
-                />
-              </section>
-
-              {/* Recent trades */}
-              <section className="space-y-3 pt-2">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-                    <span className="flex h-5 w-5 items-center justify-center rounded-full bg-purple-500/10 text-purple-500 text-xs font-bold">
-                      6
-                    </span>
-                    <span>Últimas Operaciones Registradas</span>
-                  </h2>
-                  <button
-                    onClick={() => setActiveTab("table")}
-                    className="text-xs font-medium text-emerald-500 hover:text-emerald-600 flex items-center gap-1 transition-colors cursor-pointer"
-                  >
-                    <span>Ver todas ({parsedTrades.length})</span>
-                    <ArrowRight className="h-3 w-3" />
-                  </button>
-                </div>
-                <TradesTable
-                  trades={parsedTrades.slice(0, 5)}
-                  onUpdateTrade={handleUpdateTrade}
-                  accountMap={auditData.accountMap}
-                  showDisciplineSummary={false}
-                  readOnly={isReadOnly}
-                />
+                <KpiCards stats={stats} compact />
               </section>
             </div>
           )}
@@ -1222,18 +999,12 @@ export default function Home() {
                 <div>
                   <h2 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
                     <ShieldCheck className="h-5 w-5 text-emerald-500" />
-                    <span>Guardián de Cuentas de Fondeo (Prop Firm Tracker)</span>
+                    <span>Plan y cuentas</span>
                   </h2>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    Termómetros de trailing drawdown, monitor de regla de consistencia y calculadora de retiros
+                    Colchón, consistencia, retiros y estado de cada cuenta
                   </p>
                 </div>
-                <button
-                  onClick={() => setActiveTab("dashboard")}
-                  className="text-xs font-medium px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors cursor-pointer"
-                >
-                  Volver a Dashboard
-                </button>
               </div>
 
               <TradingPlanPanel
@@ -1253,94 +1024,7 @@ export default function Home() {
                 selectedAccountId={selectedAccount}
                 onSelectAccount={(accId) => setSelectedAccount(accId)}
               />
-            </section>
-          )}
 
-          {/* ─── TAB: REVIEW ─── */}
-          {activeTab === "review" && (
-            <section className="space-y-4 animate-fadeIn">
-              <div className="flex items-center justify-between">
-                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                  Resumen Semanal & Mensual
-                </h2>
-                <button
-                  onClick={() => setActiveTab("dashboard")}
-                  className="text-xs font-medium px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors"
-                >
-                  Volver a Dashboard
-                </button>
-              </div>
-              <PeriodReview trades={parsedTrades} />
-
-              {/* Matriz de Rentabilidad Horaria (Sweet Spot) */}
-              <div className="pt-2">
-                <SweetSpotHeatmap trades={parsedTrades} />
-              </div>
-            </section>
-          )}
-
-          {/* ─── TAB: CALENDAR ─── */}
-          {activeTab === "calendar" && (
-            <section className="space-y-4 animate-fadeIn">
-              <div className="flex items-center justify-between">
-                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                  Profit Calendar
-                </h2>
-                <button
-                  onClick={() => setActiveTab("dashboard")}
-                  className="text-xs font-medium px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors"
-                >
-                  Volver a Dashboard
-                </button>
-              </div>
-              <ProfitCalendar trades={parsedTrades} />
-            </section>
-          )}
-
-          {/* ─── TAB: TABLE ─── */}
-          {activeTab === "table" && (
-            <section className="space-y-4 animate-fadeIn">
-              <div className="flex items-center justify-between">
-                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                  Diario Cronológico de Operaciones
-                </h2>
-                <button
-                  onClick={() => setActiveTab("dashboard")}
-                  className="text-xs font-medium px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors cursor-pointer"
-                >
-                  Volver a Dashboard
-                </button>
-              </div>
-              <TradesTable
-                trades={parsedTrades}
-                onUpdateTrade={handleUpdateTrade}
-                accountMap={auditData.accountMap}
-                showDisciplineSummary={true}
-                readOnly={isReadOnly}
-              />
-            </section>
-          )}
-
-          {/* ─── TAB: ACCOUNTS ─── */}
-          {activeTab === "accounts" && (
-            <section className="space-y-4 animate-fadeIn">
-              <div className="flex items-center justify-between">
-                <div>
-                  <h2 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-                    <ShieldAlert className="h-5 w-5 text-rose-500" />
-                    <span>Historial & Gestión de Cuentas</span>
-                  </h2>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    Gestiona cuentas activas, audita cuentas quemadas o canceladas y aísla sus balances del dashboard.
-                  </p>
-                </div>
-                <button
-                  onClick={() => setActiveTab("dashboard")}
-                  className="text-xs font-medium px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors cursor-pointer"
-                >
-                  Volver a Dashboard
-                </button>
-              </div>
               <AccountsManager
                 accounts={auditData.accounts}
                 operations={auditData.operations}
@@ -1352,6 +1036,52 @@ export default function Home() {
                   const refreshed = await loadUserDataFromSupabase(targetUserId);
                   setAuditData(refreshed);
                 }}
+              />
+            </section>
+          )}
+
+          {/* ─── TAB: REVIEW ─── */}
+          {activeTab === "review" && (
+            <section className="space-y-4 animate-fadeIn">
+              <div className="flex items-center justify-between">
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  Estadísticas
+                </h2>
+              </div>
+              <KpiCards stats={stats} />
+              <PeriodReview trades={parsedTrades} />
+              <PerformanceCharts
+                equityData={equityData}
+                dailyData={dailyData}
+                symbolData={symbolData}
+                pnlDistribution={pnlDistribution}
+                hourlyData={hourlyData}
+                initialBalance={realInitialBalance}
+                currentBalance={realBalance}
+              />
+
+              {/* Matriz de Rentabilidad Horaria (Sweet Spot) */}
+              <div className="pt-2">
+                <SweetSpotHeatmap trades={parsedTrades} />
+              </div>
+              <OvertradingAnalysis trades={parsedTrades} />
+            </section>
+          )}
+
+          {/* ─── TAB: TABLE ─── */}
+          {activeTab === "table" && (
+            <section className="space-y-4 animate-fadeIn">
+              <div className="flex items-center justify-between">
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  Diario
+                </h2>
+              </div>
+              <ProfitCalendar trades={parsedTrades} />
+              <TradesTable
+                trades={parsedTrades}
+                onUpdateTrade={handleUpdateTrade}
+                accountMap={auditData.accountMap}
+                readOnly={isReadOnly}
               />
             </section>
           )}

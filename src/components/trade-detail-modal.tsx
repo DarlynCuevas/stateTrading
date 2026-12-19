@@ -3,25 +3,19 @@
 import * as React from "react";
 import { createPortal } from "react-dom";
 import { ParsedTrade } from "@/lib/types";
+import { formatTradeTime } from "@/lib/trading-day";
 import {
   X,
   Clock,
   TrendingUp,
   TrendingDown,
-  Tag,
-  AlertTriangle,
-  CheckCircle2,
   Image as ImageIcon,
   BookOpen,
-  DollarSign,
   Maximize2,
   Trash2,
   ExternalLink,
   Save,
   Check,
-  Target,
-  Shield,
-  Sparkles,
   Eye,
 } from "lucide-react";
 
@@ -34,59 +28,6 @@ interface TradeDetailModalProps {
   readOnly?: boolean;
 }
 
-const COMMON_SETUPS = [
-  "Da Vinci",
-  "FVG / Imbalance",
-  "Break & Retest",
-  "Order Block",
-  "Liquidity Sweep",
-  "Trend Following",
-  "Reversión",
-  "Ruptura de Rango",
-  "Apertura NY",
-  "Scalp Momentum",
-];
-
-const COMMON_ERRORS = [
-  "FOMO / Entrada tarde",
-  "Revenge Trading",
-  "Mover / Quitar Stop Loss",
-  "Salida prematura por miedo",
-  "Sobreapalancamiento",
-  "Operar fuera de sesión",
-  "Entrada anticipada (Sin confirmación)",
-  "Ignorar plan de trading",
-  "Perseguir precio",
-];
-
-const COMMON_WINS = [
-  "Respetó el Stop Loss",
-  "Paciencia en la entrada",
-  "Gestión de riesgo impecable",
-  "Esperó confirmación técnica",
-  "Take Profit según plan",
-  "Excelente ratio R:R",
-];
-
-const SESSIONS = [
-  "Apertura NY (15:30-17:30)",
-  "Mediodía NY (17:30-19:30)",
-  "Cierre NY (19:30-22:00)",
-  "Londres (08:00-15:30)",
-  "Asia (00:00-08:00)",
-];
-
-function normalizeSession(raw?: string | null): string {
-  if (!raw) return "";
-  const lower = raw.toLowerCase();
-  if (lower.includes("apertura")) return "Apertura NY (15:30-17:30)";
-  if (lower.includes("mediod")) return "Mediodía NY (17:30-19:30)";
-  if (lower.includes("cierre")) return "Cierre NY (19:30-22:00)";
-  if (lower.includes("londres")) return "Londres (08:00-15:30)";
-  if (lower.includes("asia")) return "Asia (00:00-08:00)";
-  return raw;
-}
-
 export function TradeDetailModal({
   trade,
   isOpen,
@@ -97,22 +38,6 @@ export function TradeDetailModal({
 }: TradeDetailModalProps) {
   const [mounted, setMounted] = React.useState(false);
 
-  const [setup, setSetup] = React.useState<string>(trade?.setup || "Da Vinci");
-  const [customSetup, setCustomSetup] = React.useState<string>("");
-  const [sesion, setSesion] = React.useState<string>(normalizeSession(trade?.sesion));
-  const [resultado, setResultado] = React.useState<string>(
-    trade?.resultado || ((trade?.netPnl ?? 0) > 0 ? "TP" : (trade?.netPnl ?? 0) < 0 ? "SL" : "BE")
-  );
-  const [sl, setSl] = React.useState<string>(trade?.sl ? String(trade.sl) : "");
-  const [tp, setTp] = React.useState<string>(trade?.tp ? String(trade.tp) : "");
-  const [riesgoUsd, setRiesgoUsd] = React.useState<string>(
-    trade?.riesgoUsd ? String(trade.riesgoUsd) : ""
-  );
-  const [rMultiple, setRMultiple] = React.useState<string>(
-    trade?.rMultiple ? String(trade.rMultiple) : ""
-  );
-  const [errores, setErrores] = React.useState<string[]>(trade?.errores || []);
-  const [aciertos, setAciertos] = React.useState<string[]>(trade?.aciertos || []);
   const [leccion, setLeccion] = React.useState<string>(trade?.leccion || "");
   const [captura, setCaptura] = React.useState<string>(trade?.captura || "");
   const [capturaPreviewOpen, setCapturaPreviewOpen] = React.useState(false);
@@ -126,18 +51,6 @@ export function TradeDetailModal({
   // Sincronizar estado cuando cambia el trade o se abre el modal
   React.useEffect(() => {
     if (trade && isOpen) {
-      setSetup(trade.setup || "Da Vinci");
-      setCustomSetup("");
-      setSesion(normalizeSession(trade.sesion));
-      setResultado(
-        trade.resultado || (trade.netPnl > 0 ? "TP" : trade.netPnl < 0 ? "SL" : "BE")
-      );
-      setSl(trade.sl ? String(trade.sl) : "");
-      setTp(trade.tp ? String(trade.tp) : "");
-      setRiesgoUsd(trade.riesgoUsd ? String(trade.riesgoUsd) : "");
-      setRMultiple(trade.rMultiple ? String(trade.rMultiple) : "");
-      setErrores(trade.errores || []);
-      setAciertos(trade.aciertos || []);
       setLeccion(trade.leccion || "");
       setCaptura(trade.captura || "");
       setSavedSuccess(false);
@@ -186,29 +99,6 @@ export function TradeDetailModal({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [isOpen, onClose, capturaPreviewOpen]);
 
-  // Cálculo automático sugerido de R-Multiple si hay riesgo en USD
-  const calculatedR = React.useMemo(() => {
-    if (!trade) return null;
-    const risk = parseFloat(riesgoUsd);
-    if (!isNaN(risk) && risk > 0) {
-      const r = trade.netPnl / risk;
-      return (r >= 0 ? "+" : "") + r.toFixed(2) + "R";
-    }
-    return null;
-  }, [riesgoUsd, trade]);
-
-  const toggleError = (err: string) => {
-    setErrores((prev) =>
-      prev.includes(err) ? prev.filter((e) => e !== err) : [...prev, err]
-    );
-  };
-
-  const toggleAcierto = (ac: string) => {
-    setAciertos((prev) =>
-      prev.includes(ac) ? prev.filter((a) => a !== ac) : [...prev, ac]
-    );
-  };
-
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) {
@@ -226,26 +116,8 @@ export function TradeDetailModal({
     if (readOnly || !trade) return;
     setSaving(true);
     try {
-      const parsedSl = sl.trim() !== "" ? parseFloat(sl) : null;
-      const parsedTp = tp.trim() !== "" ? parseFloat(tp) : null;
-      const parsedRisk = riesgoUsd.trim() !== "" ? parseFloat(riesgoUsd) : null;
-      const parsedR =
-        rMultiple.trim() !== ""
-          ? parseFloat(rMultiple)
-          : parsedRisk && parsedRisk > 0
-          ? Number((trade.netPnl / parsedRisk).toFixed(2))
-          : null;
-
+      // Solo nota y captura: el resto de campos guardados en la base de datos no se toca
       await onSave(trade.id, {
-        setup: setup.trim() || null,
-        sesion: sesion.trim() || null,
-        resultado: resultado.trim() || null,
-        sl: parsedSl,
-        tp: parsedTp,
-        riesgoUsd: parsedRisk,
-        rMultiple: parsedR,
-        errores,
-        aciertos,
         leccion: leccion.trim() || null,
         captura: captura.trim() || null,
       });
@@ -324,7 +196,7 @@ export function TradeDetailModal({
                 </div>
                 <div className="text-xs text-slate-500 dark:text-slate-400 mt-1 flex items-center gap-2">
                   <Clock className="h-3.5 w-3.5 text-slate-400" />
-                  <span>{trade.openTime}</span>
+                  <span title={trade.openTime}>{formatTradeTime(trade.openTime)}</span>
                   {trade.holdingTimeMinutes !== undefined && (
                     <span>• {trade.holdingTimeMinutes} min de duración</span>
                   )}
@@ -398,269 +270,12 @@ export function TradeDetailModal({
               </div>
             </div>
 
-            {/* 2. Setup & Estrategia */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <label className="font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
-                  <Tag className="h-3.5 w-3.5 text-emerald-500" />
-                  <span>Setup / Estrategia Utilizada</span>
-                </label>
-                {!readOnly && setup && (
-                  <button
-                    onClick={() => setSetup("")}
-                    className="text-[10px] text-slate-400 hover:text-rose-500 transition-colors cursor-pointer"
-                  >
-                    Borrar selección
-                  </button>
-                )}
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {COMMON_SETUPS.map((s) => {
-                  const isSelected = setup === s;
-                  return (
-                    <button
-                      key={s}
-                      type="button"
-                      disabled={readOnly}
-                      onClick={() => !readOnly && setSetup(isSelected ? "" : s)}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-all ${
-                        isSelected
-                          ? "bg-emerald-500 text-white font-bold shadow-sm shadow-emerald-500/20"
-                          : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700/70"
-                      } ${readOnly ? "cursor-default opacity-90" : "cursor-pointer"}`}
-                    >
-                      {s}
-                    </button>
-                  );
-                })}
-              </div>
-              {/* Input personalizado si el setup no está en la lista */}
-              {!readOnly && (
-                <div className="flex items-center gap-2 pt-1">
-                  <input
-                    type="text"
-                    placeholder="O escribe otro setup personalizado..."
-                    value={customSetup}
-                    onChange={(e) => setCustomSetup(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && customSetup.trim()) {
-                        e.preventDefault();
-                        setSetup(customSetup.trim());
-                        setCustomSetup("");
-                      }
-                    }}
-                    className="flex-1 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-emerald-500 text-xs"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (customSetup.trim()) {
-                        setSetup(customSetup.trim());
-                        setCustomSetup("");
-                      }
-                    }}
-                    disabled={!customSetup.trim()}
-                    className="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 font-medium disabled:opacity-40 transition-colors"
-                  >
-                    Asignar
-                  </button>
-                </div>
-              )}
-            </div>
-
-            {/* 3. Sesión de Mercado & Resultado */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
-                <label className="font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5 mb-2">
-                  <Clock className="h-3.5 w-3.5 text-blue-500" />
-                  <span>Sesión Operativa</span>
-                </label>
-                <select
-                  value={sesion}
-                  onChange={(e) => setSesion(e.target.value)}
-                  disabled={readOnly}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 focus:outline-none focus:ring-1 focus:ring-emerald-500 disabled:opacity-80 disabled:cursor-not-allowed"
-                >
-                  <option value="">Seleccionar sesión...</option>
-                  {SESSIONS.map((sess) => (
-                    <option key={sess} value={sess}>
-                      {sess}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5 mb-2">
-                  <Target className="h-3.5 w-3.5 text-amber-500" />
-                  <span>Resultado Técnico</span>
-                </label>
-                <div className="grid grid-cols-4 gap-1.5">
-                  {["TP", "SL", "BE", "Manual"].map((res) => {
-                    const isSelected = resultado === res;
-                    return (
-                      <button
-                        key={res}
-                        type="button"
-                        disabled={readOnly}
-                        onClick={() => !readOnly && setResultado(res)}
-                        className={`py-1.5 rounded-lg font-bold transition-all text-center ${
-                          isSelected
-                            ? res === "TP"
-                              ? "bg-emerald-500 text-white"
-                              : res === "SL"
-                              ? "bg-rose-500 text-white"
-                              : "bg-blue-500 text-white"
-                            : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-700"
-                        } ${readOnly ? "cursor-default opacity-85" : "cursor-pointer"}`}
-                      >
-                        {res}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
-
-            {/* 4. Plan de Riesgo (R:R, SL, TP) */}
-            <div className="p-4 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/40 dark:bg-slate-800/20 space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
-                  <Shield className="h-3.5 w-3.5 text-indigo-500" />
-                  <span>Plan de Riesgo & R-Multiple</span>
-                </span>
-                {calculatedR && (
-                  <span className="text-[11px] font-mono font-bold text-indigo-600 dark:text-indigo-400 bg-indigo-500/10 px-2 py-0.5 rounded">
-                    R Calculado: {calculatedR}
-                  </span>
-                )}
-              </div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                <div>
-                  <span className="text-[10px] text-slate-500 font-medium">
-                    Stop Loss Planeado
-                  </span>
-                  <input
-                    type="number"
-                    step="any"
-                    placeholder="ej: 21450"
-                    value={sl}
-                    onChange={(e) => setSl(e.target.value)}
-                    disabled={readOnly}
-                    className="w-full mt-1 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 font-mono text-xs focus:ring-1 focus:ring-emerald-500 disabled:opacity-75 disabled:cursor-not-allowed"
-                  />
-                </div>
-                <div>
-                  <span className="text-[10px] text-slate-500 font-medium">
-                    Take Profit Planeado
-                  </span>
-                  <input
-                    type="number"
-                    step="any"
-                    placeholder="ej: 21520"
-                    value={tp}
-                    onChange={(e) => setTp(e.target.value)}
-                    disabled={readOnly}
-                    className="w-full mt-1 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 font-mono text-xs focus:ring-1 focus:ring-emerald-500 disabled:opacity-75 disabled:cursor-not-allowed"
-                  />
-                </div>
-                <div>
-                  <span className="text-[10px] text-slate-500 font-medium">
-                    Riesgo Planeado ($)
-                  </span>
-                  <input
-                    type="number"
-                    step="any"
-                    placeholder="ej: 250"
-                    value={riesgoUsd}
-                    onChange={(e) => setRiesgoUsd(e.target.value)}
-                    disabled={readOnly}
-                    className="w-full mt-1 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 font-mono text-xs focus:ring-1 focus:ring-emerald-500 disabled:opacity-75 disabled:cursor-not-allowed"
-                  />
-                </div>
-                <div>
-                  <span className="text-[10px] text-slate-500 font-medium">
-                    R-Multiple Real
-                  </span>
-                  <input
-                    type="number"
-                    step="0.01"
-                    placeholder={calculatedR || "ej: 2.5"}
-                    value={rMultiple}
-                    onChange={(e) => setRMultiple(e.target.value)}
-                    disabled={readOnly}
-                    className="w-full mt-1 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 font-mono text-xs focus:ring-1 focus:ring-emerald-500 disabled:opacity-75 disabled:cursor-not-allowed"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {/* 5. Auditoría de Psicología & Errores */}
-            <div className="space-y-3">
-              <div>
-                <label className="font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1.5 mb-1.5">
-                  <AlertTriangle className="h-3.5 w-3.5" />
-                  <span>Errores de Ejecución y Psicología</span>
-                  <span className="text-[10px] font-normal text-slate-400">
-                    (Haz clic para marcar lo que ocurrió)
-                  </span>
-                </label>
-                <div className="flex flex-wrap gap-1.5">
-                  {COMMON_ERRORS.map((err) => {
-                    const isSelected = errores.includes(err);
-                    return (
-                      <button
-                        key={err}
-                        type="button"
-                        disabled={readOnly}
-                        onClick={() => !readOnly && toggleError(err)}
-                        className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-all ${
-                          isSelected
-                            ? "bg-rose-500 text-white font-bold shadow-sm shadow-rose-500/20"
-                            : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400"
-                        } ${readOnly ? "cursor-default opacity-85" : "cursor-pointer"}`}
-                      >
-                        {err}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div>
-                <label className="font-semibold text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5 mb-1.5">
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  <span>Aciertos & Buena Disciplina</span>
-                </label>
-                <div className="flex flex-wrap gap-1.5">
-                  {COMMON_WINS.map((win) => {
-                    const isSelected = aciertos.includes(win);
-                    return (
-                      <button
-                        key={win}
-                        type="button"
-                        disabled={readOnly}
-                        onClick={() => !readOnly && toggleAcierto(win)}
-                        className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-all ${
-                          isSelected
-                            ? "bg-emerald-500 text-white font-bold shadow-sm shadow-emerald-500/20"
-                            : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-emerald-500/10 hover:text-emerald-600 dark:hover:text-emerald-400"
-                        } ${readOnly ? "cursor-default opacity-85" : "cursor-pointer"}`}
-                      >
-                        {win}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
-
-            {/* 6. Captura de Pantalla / Gráfico */}
+            {/* 2. Captura de Pantalla / Gráfico */}
             <div className="space-y-2">
               <div className="flex items-center justify-between">
                 <label className="font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
                   <ImageIcon className="h-3.5 w-3.5 text-cyan-500" />
-                  <span>Captura del Gráfico (TradingView)</span>
+                  <span>Captura del gráfico (opcional)</span>
                 </label>
                 {!readOnly && (
                   <span className="text-[10px] text-slate-400">
@@ -739,15 +354,15 @@ export function TradeDetailModal({
               )}
             </div>
 
-            {/* 7. Notas del Diario & Lección Aprendida */}
+            {/* 3. Nota */}
             <div className="space-y-1.5">
               <label className="font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
                 <BookOpen className="h-3.5 w-3.5 text-amber-500" />
-                <span>Diario & Lección Aprendida</span>
+                <span>Nota (opcional)</span>
               </label>
               <textarea
                 rows={3}
-                placeholder={readOnly ? "Sin notas registradas." : "¿Qué viste antes de entrar? ¿Qué sentiste durante el trade? ¿Qué lección de disciplina o ejecución te deja esta operación?"}
+                placeholder={readOnly ? "Sin notas registradas." : "Lo que quieras recordar de esta operación"}
                 value={leccion}
                 onChange={(e) => setLeccion(e.target.value)}
                 disabled={readOnly}

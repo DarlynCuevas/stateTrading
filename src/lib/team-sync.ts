@@ -89,6 +89,7 @@ export async function loadUserDataFromSupabase(userId?: string) {
       estado: a.estado || (a.activa === false ? "quemada" : "activa"),
       fechaBaja: a.fecha_baja,
       motivoBaja: a.motivo_baja,
+      creadaEn: a.created_at,
     }));
 
     // Normalizar Operaciones
@@ -153,7 +154,7 @@ export async function updateAccountStatus(
   const supabase = createClient();
   const { error } = await supabase
     .from("trading_accounts")
-    .update({ activa: status === "activa", updated_at: new Date().toISOString() })
+    .update({ activa: status === "activa" }) // updated_at solo lo mueve el sincronizador
     .eq("id", accountId)
     .eq("user_id", userId);
 

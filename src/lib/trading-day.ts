@@ -47,6 +47,33 @@ export function currentTradingDayKey(): string {
   return tradingDayKey(new Date());
 }
 
+const cmeClockFmt = new Intl.DateTimeFormat("en-US", {
+  timeZone: CME_TIMEZONE,
+  weekday: "short",
+  hour: "2-digit",
+  hourCycle: "h23",
+});
+
+/** ¿Está abierto el mercado de futuros? Domingo 17:00 a viernes 16:00 de Chicago, con pausa diaria de 16:00 a 17:00. No tiene en cuenta festivos. */
+export function isFuturesMarketOpen(now: Date = new Date()): boolean {
+  const parts = cmeClockFmt.formatToParts(now);
+  const weekday = parts.find((x) => x.type === "weekday")!.value;
+  const hour = Number(parts.find((x) => x.type === "hour")!.value);
+  if (weekday === "Sat") return false;
+  if (weekday === "Sun") return hour >= 17;
+  if (weekday === "Fri") return hour < 16;
+  return hour !== 16;
+}
+
+/** Fecha corta en hora de Madrid: "18 dic, 16:10". */
+export function formatTradeTime(value: string | number | Date | null | undefined): string {
+  const d = toDate(value);
+  if (!d) return "-";
+  const day = d.toLocaleDateString("es-ES", { timeZone: MARKET_TIMEZONE, day: "numeric", month: "short" });
+  const time = d.toLocaleTimeString("es-ES", { timeZone: MARKET_TIMEZONE, hour: "2-digit", minute: "2-digit" });
+  return `${day}, ${time}`;
+}
+
 /** Día de la semana (0 = domingo … 6 = sábado) de una clave AAAA-MM-DD. */
 export function weekdayOfDayKey(dayKey: string): number {
   return new Date(`${dayKey}T12:00:00Z`).getUTCDay();

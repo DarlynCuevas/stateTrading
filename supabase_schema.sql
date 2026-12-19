@@ -104,6 +104,23 @@ create table if not exists public.trades (
 -- pero solo el dueño puede crear o modificar sus propias cuentas y operaciones.
 -- ==============================================================================
 
+-- Miembros del equipo: solo se edita desde el SQL Editor (sin políticas ni permisos para la API)
+create table if not exists public.team_members (
+  user_id uuid primary key references auth.users(id) on delete cascade
+);
+alter table public.team_members enable row level security;
+revoke all on public.team_members from anon, authenticated;
+
+create or replace function public.is_team_member()
+returns boolean
+language sql stable security definer
+set search_path = ''
+as $$
+  select exists (select 1 from public.team_members where user_id = (select auth.uid()));
+$$;
+revoke all on function public.is_team_member() from public, anon;
+grant execute on function public.is_team_member() to authenticated;
+
 alter table public.profiles enable row level security;
 alter table public.trading_accounts enable row level security;
 alter table public.trades enable row level security;
@@ -113,40 +130,40 @@ drop policy if exists "Cualquiera autenticado puede ver perfiles" on public.prof
 create policy "Cualquiera autenticado puede ver perfiles"
   on public.profiles for select
   to authenticated
-  using (true);
+  using (public.is_team_member());
 
 drop policy if exists "Cada usuario actualiza su propio perfil" on public.profiles;
 create policy "Cada usuario actualiza su propio perfil"
   on public.profiles for update
   to authenticated
-  using (auth.uid() = id);
+  using (public.is_team_member() and auth.uid() = id);
 
 drop policy if exists "Cada usuario inserta su propio perfil" on public.profiles;
 create policy "Cada usuario inserta su propio perfil"
   on public.profiles for insert
   to authenticated
-  with check (auth.uid() = id);
+  with check (public.is_team_member() and auth.uid() = id);
 
 -- TRADING_ACCOUNTS:
 create policy "Cualquiera autenticado puede ver las cuentas del equipo"
   on public.trading_accounts for select
   to authenticated
-  using (true);
+  using (public.is_team_member());
 
 create policy "Solo el dueño puede insertar o actualizar sus cuentas"
   on public.trading_accounts for all
   to authenticated
-  using (auth.uid() = user_id)
-  with check (auth.uid() = user_id);
+  using (public.is_team_member() and auth.uid() = user_id)
+  with check (public.is_team_member() and auth.uid() = user_id);
 
 -- TRADES:
 create policy "Cualquiera autenticado puede auditar y ver los trades del equipo"
   on public.trades for select
   to authenticated
-  using (true);
+  using (public.is_team_member());
 
 create policy "Solo el dueño puede insertar o modificar sus trades"
   on public.trades for all
   to authenticated
-  using (auth.uid() = user_id)
-  with check (auth.uid() = user_id);
+  using (public.is_team_member() and auth.uid() = user_id)
+  with check (public.is_team_member() and auth.uid() = user_id);

@@ -20,9 +20,11 @@ import {
 
 interface KpiCardsProps {
   stats: AccountStats;
+  /** Solo la fila principal */
+  compact?: boolean;
 }
 
-export function KpiCards({ stats }: KpiCardsProps) {
+export function KpiCards({ stats, compact = false }: KpiCardsProps) {
   const isPnlPositive = stats.totalNetPnl >= 0;
   const isAvgPositive = stats.averageTrade >= 0;
 
@@ -137,6 +139,7 @@ export function KpiCards({ stats }: KpiCardsProps) {
       </div>
 
       {/* Fila 2: Métricas Avanzadas de Riesgo y Rendimiento (Estilo FX Replay) */}
+      {!compact && (
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
         {/* 1. Max Drawdown */}
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-sm flex flex-col justify-between hover:border-slate-300 dark:hover:border-slate-700 transition-all">
@@ -244,6 +247,7 @@ export function KpiCards({ stats }: KpiCardsProps) {
           </div>
         </div>
       </div>
+      )}
     </div>
   );
 }

@@ -28,11 +28,11 @@ drop policy if exists "Planes visibles por usuarios autenticados" on public.trad
 create policy "Planes visibles por usuarios autenticados"
   on public.trading_plans for select
   to authenticated
-  using (true);
+  using (public.is_team_member());
 
 drop policy if exists "Usuarios gestionan sus propios planes" on public.trading_plans;
 create policy "Usuarios gestionan sus propios planes"
   on public.trading_plans for all
   to authenticated
-  using (auth.uid() = user_id)
-  with check (auth.uid() = user_id);
+  using (public.is_team_member() and auth.uid() = user_id)
+  with check (public.is_team_member() and auth.uid() = user_id);

@@ -5,8 +5,9 @@ import { createPortal } from "react-dom";
 import {
   EconomicEvent,
   getTodayNewsStatus,
-  getWeeklyEconomicEvents,
+  NEWS_RISK_WINDOW_MIN,
 } from "@/lib/economic-calendar";
+import { CalendarApiResponse } from "@/lib/news-types";
 import {
   Flame,
   AlertTriangle,
@@ -21,14 +22,16 @@ import {
 export function EconomicNewsPill({ onOpenFullNews }: { onOpenFullNews?: () => void } = {}) {
   const [mounted, setMounted] = React.useState(false);
   const [modalOpen, setModalOpen] = React.useState(false);
-  const [status, setStatus] = React.useState(() => getTodayNewsStatus());
-  const [allWeeklyEvents, setAllWeeklyEvents] = React.useState<EconomicEvent[]>(() => getWeeklyEconomicEvents());
+  const [status, setStatus] = React.useState(() => getTodayNewsStatus([]));
+  const [allWeeklyEvents, setAllWeeklyEvents] = React.useState<EconomicEvent[]>([]);
+  const [availability, setAvailability] = React.useState<"loading" | "live" | "unavailable">("loading");
 
   React.useEffect(() => {
     setMounted(true);
   }, []);
 
-  // Cargar eventos reales unificados desde /api/news y sincronizar cada 60s
+  // Noticias rojas de EE. UU. desde /api/news, cada 60 s.
+  // Si no hay datos reales se avisa; nunca se rellena con eventos de ejemplo.
   React.useEffect(() => {
     let isMounted = true;
 
@@ -36,34 +39,30 @@ export function EconomicNewsPill({ onOpenFullNews }: { onOpenFullNews?: () => vo
       try {
         const res = await fetch("/api/news");
         if (!res.ok) throw new Error("Error fetching /api/news");
-        const json = await res.json();
-        if (json.calendar && Array.isArray(json.calendar) && json.calendar.length > 0) {
-          const events: EconomicEvent[] = json.calendar.map((c: any) => ({
+        const json: CalendarApiResponse = await res.json();
+        if (json.status !== "live") throw new Error("Calendario no disponible");
+        const events: EconomicEvent[] = json.calendar
+          .filter((c) => c.impact === "HIGH" && c.country === "USD")
+          .map((c) => ({
             id: c.id,
             title: c.title,
             currency: c.country,
-            impact: c.impact as "HIGH" | "MEDIUM" | "LOW",
-            dateTime: c.date ? `${c.date}T${c.time || "14:30"}:00` : new Date().toISOString(),
-            timeFormatted: c.time || "14:30",
+            impact: "HIGH" as const,
+            dateTime: `${c.date}T${c.time}:00`,
+            timeFormatted: c.time,
             forecast: c.forecast,
             previous: c.previous,
             description: c.description || "",
           }));
-
-          if (isMounted && events.length > 0) {
-            setAllWeeklyEvents(events);
-            setStatus(getTodayNewsStatus(new Date(), events));
-            return;
-          }
-        }
+        if (!isMounted) return;
+        setAllWeeklyEvents(events);
+        setStatus(getTodayNewsStatus(events));
+        setAvailability("live");
       } catch {
-        // En caso de fallo o desconexión, fallback al calendario estándar local
-      }
-
-      if (isMounted) {
-        const localEvents = getWeeklyEconomicEvents();
-        setAllWeeklyEvents(localEvents);
-        setStatus(getTodayNewsStatus(new Date(), localEvents));
+        if (!isMounted) return;
+        setAllWeeklyEvents([]);
+        setStatus(getTodayNewsStatus([]));
+        setAvailability("unavailable");
       }
     }
 
@@ -94,7 +93,9 @@ export function EconomicNewsPill({ onOpenFullNews }: { onOpenFullNews?: () => vo
         type="button"
         onClick={() => setModalOpen(true)}
         className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer select-none ${
-          isInHighRiskWindow
+          availability === "unavailable"
+            ? "bg-amber-500/15 text-amber-700 dark:text-amber-400 border border-amber-500/40"
+            : isInHighRiskWindow
             ? "bg-rose-500 text-white animate-pulse shadow-md shadow-rose-500/30"
             : isImminent
             ? "bg-rose-500/15 text-rose-600 dark:text-rose-400 border border-rose-500/40 hover:bg-rose-500/25 animate-pulse"
@@ -104,7 +105,14 @@ export function EconomicNewsPill({ onOpenFullNews }: { onOpenFullNews?: () => vo
         }`}
         title="Calendario Económico de Noticias de Alto Impacto (Carpetas Rojas)"
       >
-        {isInHighRiskWindow ? (
+        {availability === "loading" ? (
+          <span>Cargando noticias…</span>
+        ) : availability === "unavailable" ? (
+          <>
+            <AlertTriangle className="h-3.5 w-3.5" />
+            <span>Calendario no disponible</span>
+          </>
+        ) : isInHighRiskWindow ? (
           <>
             <Flame className="h-3.5 w-3.5" />
             <span>
@@ -157,7 +165,7 @@ export function EconomicNewsPill({ onOpenFullNews }: { onOpenFullNews?: () => vo
                     </span>
                   </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    Evita operar 5 minutos antes y después de estas noticias para proteger tu cuenta de fondeo
+                    Sin entradas ni órdenes {NEWS_RISK_WINDOW_MIN} minutos antes y después de estas noticias
                   </p>
                 </div>
               </div>
@@ -172,15 +180,15 @@ export function EconomicNewsPill({ onOpenFullNews }: { onOpenFullNews?: () => vo
 
             {/* Contenido */}
             <div className="p-5 space-y-5 overflow-y-auto flex-1 min-h-0 text-xs">
-              {/* Alerta de regla de fondeo */}
-              <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/20 flex items-start gap-3">
-                <Info className="h-4 w-4 text-amber-500 shrink-0 mt-0.5" />
-                <div className="text-xs text-amber-800 dark:text-amber-300 leading-relaxed">
-                  <strong>Regla de oro de cuentas de fondeo:</strong> Apex y Tradovate sufren
-                  ensanchamiento brusco de spreads y deslices de Stop Loss durante eventos de alto impacto.
-                  La recomendación profesional es estar 100% plano (sin posiciones abiertas) durante la publicación.
+              {availability === "unavailable" && (
+                <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/20 flex items-start gap-3 text-amber-800 dark:text-amber-300 leading-relaxed">
+                  <Info className="h-4 w-4 text-amber-500 shrink-0 mt-0.5" />
+                  <span>
+                    <strong>No se han podido cargar las noticias.</strong> Puede haber noticias importantes hoy:
+                    compruébalas en otro calendario antes de operar.
+                  </span>
                 </div>
-              </div>
+              )}
 
               {/* Eventos de Hoy */}
               <div>
@@ -191,7 +199,7 @@ export function EconomicNewsPill({ onOpenFullNews }: { onOpenFullNews?: () => vo
 
                 {todayEvents.length === 0 ? (
                   <div className="p-4 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/30 text-center text-slate-400">
-                    No hay eventos de impacto rojo programados para hoy. Condiciones limpias de volatilidad normal.
+                    {availability === "live" ? "No hay noticias rojas de EE. UU. hoy." : "Sin datos."}
                   </div>
                 ) : (
                   <div className="space-y-2">
@@ -233,7 +241,7 @@ export function EconomicNewsPill({ onOpenFullNews }: { onOpenFullNews?: () => vo
               <div>
                 <h4 className="font-bold text-slate-800 dark:text-slate-200 mb-2.5 flex items-center gap-1.5 text-xs uppercase tracking-wider text-slate-500">
                   <Calendar className="h-3.5 w-3.5 text-blue-500" />
-                  <span>Calendario Completo de la Semana</span>
+                  <span>Noticias Rojas de la Semana</span>
                 </h4>
                 <div className="space-y-2">
                   {allWeeklyEvents.map((ev) => {
@@ -283,7 +291,7 @@ export function EconomicNewsPill({ onOpenFullNews }: { onOpenFullNews?: () => vo
                     }}
                     className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white transition-colors flex items-center gap-1.5 shadow-sm"
                   >
-                    <span>Ver Noticias & Mercado</span>
+                    <span>Ver Calendario Completo</span>
                     <ChevronRight className="h-3.5 w-3.5" />
                   </button>
                 )}

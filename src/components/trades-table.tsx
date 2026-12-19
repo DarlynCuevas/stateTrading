@@ -2,34 +2,27 @@
 
 import * as React from "react";
 import { ParsedTrade } from "@/lib/types";
+import { formatTradeTime } from "@/lib/trading-day";
 import {
   Table,
   ChevronLeft,
   ChevronRight,
   Clock,
   Search,
-  Filter,
   ArrowUpDown,
   ArrowUp,
   ArrowDown,
   X,
-  Tag,
-  AlertTriangle,
-  CheckCircle2,
   Image as ImageIcon,
   BookOpen,
   Edit3,
-  ShieldCheck,
-  Sparkles,
 } from "lucide-react";
 import { TradeDetailModal } from "@/components/trade-detail-modal";
-import { DisciplineSummary } from "@/components/discipline-summary";
 
 interface TradesTableProps {
   trades: ParsedTrade[];
   onUpdateTrade?: (tradeId: string, updates: Partial<ParsedTrade>) => Promise<void>;
   accountMap?: Record<string, { nombre: string }>;
-  showDisciplineSummary?: boolean;
   readOnly?: boolean;
 }
 
@@ -39,14 +32,12 @@ type SortColumn =
   | "entryPrice"
   | "exitPrice"
   | "quantity"
-  | "netPnl"
-  | "setup";
+  | "netPnl";
 
 export function TradesTable({
   trades,
   onUpdateTrade,
   accountMap,
-  showDisciplineSummary = true,
   readOnly = false,
 }: TradesTableProps) {
   const [currentPage, setCurrentPage] = React.useState(1);
@@ -54,8 +45,6 @@ export function TradesTable({
   const [selectedSymbol, setSelectedSymbol] = React.useState("ALL");
   const [selectedSide, setSelectedSide] = React.useState("ALL");
   const [selectedResult, setSelectedResult] = React.useState("ALL");
-  const [selectedSetup, setSelectedSetup] = React.useState("ALL");
-  const [selectedDiscipline, setSelectedDiscipline] = React.useState("ALL");
   const [sortColumn, setSortColumn] = React.useState<SortColumn>("openTime");
   const [sortDirection, setSortDirection] = React.useState<"asc" | "desc">("desc");
 
@@ -74,28 +63,17 @@ export function TradesTable({
     return Array.from(syms).sort();
   }, [trades]);
 
-  // Lista única de setups para el filtro
-  const uniqueSetups = React.useMemo(() => {
-    const s = new Set<string>();
-    trades.forEach((t) => {
-      if (t.setup) s.add(t.setup);
-    });
-    return Array.from(s).sort();
-  }, [trades]);
-
   // Filtrado y Ordenamiento
   const filteredAndSortedTrades = React.useMemo(() => {
     return trades
       .filter((t) => {
-        // Búsqueda por texto (símbolo, fecha, setup, errores, lección)
+        // Búsqueda por texto (símbolo, fecha, nota)
         if (searchQuery.trim() !== "") {
           const q = searchQuery.toLowerCase();
           const matchesSym = t.symbol.toLowerCase().includes(q);
-          const matchesDate = t.openTime.toLowerCase().includes(q);
-          const matchesSetup = t.setup?.toLowerCase().includes(q) ?? false;
+          const matchesDate = t.openTime.toLowerCase().includes(q) || formatTradeTime(t.openTime).includes(q);
           const matchesLesson = t.leccion?.toLowerCase().includes(q) ?? false;
-          const matchesError = t.errores?.some((e) => e.toLowerCase().includes(q)) ?? false;
-          if (!matchesSym && !matchesDate && !matchesSetup && !matchesLesson && !matchesError) {
+          if (!matchesSym && !matchesDate && !matchesLesson) {
             return false;
           }
         }
@@ -115,27 +93,6 @@ export function TradesTable({
         if (selectedResult !== "ALL") {
           if (selectedResult === "WIN" && t.netPnl <= 0) return false;
           if (selectedResult === "LOSS" && t.netPnl >= 0) return false;
-        }
-
-        // Filtro por Setup
-        if (selectedSetup !== "ALL") {
-          if (selectedSetup === "SIN_SETUP" && t.setup) return false;
-          if (selectedSetup !== "SIN_SETUP" && t.setup !== selectedSetup) return false;
-        }
-
-        // Filtro por Disciplina
-        if (selectedDiscipline !== "ALL") {
-          const hasErrors = t.errores && t.errores.length > 0;
-          const isAudited =
-            hasErrors ||
-            (t.aciertos && t.aciertos.length > 0) ||
-            !!t.setup ||
-            !!t.leccion ||
-            !!t.captura;
-
-          if (selectedDiscipline === "ERRORS" && !hasErrors) return false;
-          if (selectedDiscipline === "CLEAN" && (hasErrors || !isAudited)) return false;
-          if (selectedDiscipline === "UNAUDITED" && isAudited) return false;
         }
 
         return true;
@@ -159,8 +116,6 @@ export function TradesTable({
     selectedSymbol,
     selectedSide,
     selectedResult,
-    selectedSetup,
-    selectedDiscipline,
     sortColumn,
     sortDirection,
   ]);
@@ -184,17 +139,13 @@ export function TradesTable({
     setSelectedSymbol("ALL");
     setSelectedSide("ALL");
     setSelectedResult("ALL");
-    setSelectedSetup("ALL");
-    setSelectedDiscipline("ALL");
   };
 
   const hasActiveFilters =
     searchQuery !== "" ||
     selectedSymbol !== "ALL" ||
     selectedSide !== "ALL" ||
-    selectedResult !== "ALL" ||
-    selectedSetup !== "ALL" ||
-    selectedDiscipline !== "ALL";
+    selectedResult !== "ALL";
 
   const handleRowClick = (t: ParsedTrade) => {
     setSelectedTrade(t);
@@ -220,19 +171,16 @@ export function TradesTable({
 
   return (
     <div className="space-y-4">
-      {/* Resumen de Impacto de la Disciplina & Errores */}
-      {showDisciplineSummary && <DisciplineSummary trades={trades} />}
-
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm overflow-hidden transition-all duration-200">
         {/* Cabecera */}
         <div className="p-5 sm:p-6 border-b border-slate-100 dark:border-slate-800/80 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
             <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
               <Table className="h-4 w-4 text-emerald-500" />
-              <span>Diario de Operaciones & Journaling Cualitativo</span>
+              <span>Operaciones</span>
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Haz clic en cualquier operación para abrir su ficha, auditar errores, añadir setups y capturas
+              Haz clic en una operación para añadir una captura o una nota
             </p>
           </div>
           <div className="inline-flex items-center px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/60 text-xs font-medium text-slate-600 dark:text-slate-300">
@@ -247,7 +195,7 @@ export function TradesTable({
             <Search className="h-3.5 w-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
             <input
               type="text"
-              placeholder="Buscar por Símbolo, Fecha, Setup o Error..."
+              placeholder="Buscar por símbolo, fecha o nota..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               className="w-full pl-8 pr-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-1 focus:ring-emerald-500"
@@ -266,33 +214,6 @@ export function TradesTable({
                 {sym}
               </option>
             ))}
-          </select>
-
-          {/* Filtro por Setup */}
-          <select
-            value={selectedSetup}
-            onChange={(e) => setSelectedSetup(e.target.value)}
-            className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 focus:outline-none focus:ring-1 focus:ring-emerald-500"
-          >
-            <option value="ALL">Setup: Todos</option>
-            <option value="SIN_SETUP">Sin setup asignado</option>
-            {uniqueSetups.map((s) => (
-              <option key={s} value={s}>
-                {s}
-              </option>
-            ))}
-          </select>
-
-          {/* Filtro por Disciplina */}
-          <select
-            value={selectedDiscipline}
-            onChange={(e) => setSelectedDiscipline(e.target.value)}
-            className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 focus:outline-none focus:ring-1 focus:ring-emerald-500"
-          >
-            <option value="ALL">Disciplina: Todos</option>
-            <option value="ERRORS">⚠️ Con Errores (FOMO, etc.)</option>
-            <option value="CLEAN">✓ 100% Limpios</option>
-            <option value="UNAUDITED">⚪ Sin Auditar</option>
           </select>
 
           {/* Filtro por Lado */}
@@ -370,7 +291,7 @@ export function TradesTable({
                   </div>
                 </th>
                 <th className="p-3.5 text-center">Lado</th>
-                <th className="p-3.5">Setup & Disciplina</th>
+                <th className="p-3.5">Notas</th>
                 <th
                   onClick={() => toggleSort("entryPrice")}
                   className="p-3.5 text-right font-mono cursor-pointer hover:text-slate-800 dark:hover:text-slate-200 transition-colors"
@@ -443,8 +364,6 @@ export function TradesTable({
                   const isPositive = t.netPnl >= 0;
                   const isShort =
                     t.type.includes("SHORT") || t.type.includes("VENTA") || t.type === "SELL";
-                  const hasErrors = t.errores && t.errores.length > 0;
-                  const hasAciertos = t.aciertos && t.aciertos.length > 0;
                   const hasCapture = !!t.captura;
                   const hasLesson = !!t.leccion;
                   const accountLabel = t.cuentaId && accountMap?.[t.cuentaId]?.nombre;
@@ -461,7 +380,7 @@ export function TradesTable({
                       <td className="p-3.5 font-mono text-slate-600 dark:text-slate-300 whitespace-nowrap">
                         <div className="flex items-center gap-1.5">
                           <Clock className="h-3 w-3 text-slate-400 shrink-0" />
-                          <span>{t.openTime}</span>
+                          <span title={t.openTime}>{formatTradeTime(t.openTime)}</span>
                         </div>
                         {accountLabel && (
                           <div className="text-[10px] text-slate-400 truncate max-w-[130px] mt-0.5">
@@ -486,41 +405,9 @@ export function TradesTable({
                         </span>
                       </td>
 
-                      {/* Setup & Disciplina */}
+                      {/* Captura y nota */}
                       <td className="p-3.5">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          {t.setup ? (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-medium bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
-                              <Tag className="h-2.5 w-2.5" />
-                              <span>{t.setup}</span>
-                            </span>
-                          ) : (
-                            <span className="text-[10px] text-slate-400 italic">
-                              Sin setup
-                            </span>
-                          )}
-
-                          {hasErrors && (
-                            <span
-                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20"
-                              title={t.errores?.join(", ")}
-                            >
-                              <AlertTriangle className="h-2.5 w-2.5" />
-                              <span>{t.errores![0]}</span>
-                              {t.errores!.length > 1 && (
-                                <span className="text-[9px] font-mono">
-                                  +{t.errores!.length - 1}
-                                </span>
-                              )}
-                            </span>
-                          )}
-
-                          {hasAciertos && !hasErrors && (
-                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] text-emerald-600 dark:text-emerald-400">
-                              <CheckCircle2 className="h-3 w-3" />
-                            </span>
-                          )}
-
                           {hasCapture && (
                             <span
                               className="text-cyan-500"
@@ -533,7 +420,7 @@ export function TradesTable({
                           {hasLesson && (
                             <span
                               className="text-amber-500"
-                              title="Tiene lección o notas"
+                              title="Tiene nota"
                             >
                               <BookOpen className="h-3 w-3" />
                             </span>

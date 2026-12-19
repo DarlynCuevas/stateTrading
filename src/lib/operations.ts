@@ -28,6 +28,7 @@ export interface Account {
   fechaBaja?: string;
   motivoBaja?: string;
   fechaCompra?: string; // YYYY-MM-DD o ISO string de compra de la evaluación
+  creadaEn?: string; // Primera vez que el sincronizador vio la cuenta (ISO)
   diasValidez?: number; // Días para pasar la prueba antes de renovación (defecto 30)
 }
 

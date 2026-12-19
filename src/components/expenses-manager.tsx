@@ -11,6 +11,9 @@ import {
   POPULAR_FIRMS,
   fetchUserFinances,
   saveExpenseRecord,
+  updateExpenseRecord,
+  findPendingExpenses,
+  PendingExpense,
   deleteExpenseRecord,
   savePayoutRecord,
   deletePayoutRecord,
@@ -26,6 +29,7 @@ import {
   Percent,
   Plus,
   Trash2,
+  Pencil,
   Calendar,
   Building2,
   Tag,
@@ -66,9 +70,12 @@ export function ExpensesManager({
   const [expenses, setExpenses] = React.useState<ExpenseRecord[]>([]);
   const [payouts, setPayouts] = React.useState<PayoutRecord[]>([]);
   const [loading, setLoading] = React.useState<boolean>(true);
+  const [pending, setPending] = React.useState(0);
+  const [failed, setFailed] = React.useState(false);
 
   // Modals state
   const [showExpenseModal, setShowExpenseModal] = React.useState(false);
+  const [editingExpense, setEditingExpense] = React.useState<ExpenseRecord | null>(null);
   const [showPayoutModal, setShowPayoutModal] = React.useState(false);
 
   // Form states for Expense
@@ -99,15 +106,18 @@ export function ExpensesManager({
     if (!userId) return;
     setLoading(true);
     try {
-      const data = await fetchUserFinances(userId);
+      const data = await fetchUserFinances(userId, !readOnly);
       setExpenses(data.expenses);
       setPayouts(data.payouts);
+      setPending(data.pending);
+      setFailed(data.failed);
     } catch (err) {
       console.error("Error loading finances:", err);
+      setFailed(true);
     } finally {
       setLoading(false);
     }
-  }, [userId]);
+  }, [userId, readOnly]);
 
   React.useEffect(() => {
     loadData();
@@ -118,35 +128,69 @@ export function ExpensesManager({
     return calculateFinanceSummary(expenses, payouts);
   }, [expenses, payouts]);
 
-  // Handler para crear Gasto
-  const handleCreateExpense = async (e: React.FormEvent) => {
+  // Cuentas sin precio. Solo con los gastos ya cargados: si no, parecería que faltan todos.
+  const pendingExpenses = React.useMemo(
+    () => (readOnly || loading || failed ? [] : findPendingExpenses(accounts, expenses)),
+    [accounts, expenses, readOnly, loading, failed]
+  );
+
+  // Abre el formulario vacío, con los datos de una cuenta pendiente o con un gasto ya guardado
+  const openExpenseForm = (from?: ExpenseRecord | PendingExpense) => {
+    const saved = from && "id" in from ? from : null;
+    const empresa = from?.empresa ?? POPULAR_FIRMS[0];
+    const known = POPULAR_FIRMS.includes(empresa);
+    setEditingExpense(saved);
+    setExpFecha(from?.fecha ?? madridTodayKey());
+    setExpEmpresa(known ? empresa : "Otra");
+    setExpEmpresaCustom(known ? "" : empresa);
+    setExpTipo(from?.tipo ?? "evaluacion");
+    setExpCuentaId(from?.cuentaId ?? "");
+    setExpMonto(saved ? String(saved.monto) : "");
+    setExpNotas(saved?.notas ?? "");
+    setShowExpenseModal(true);
+  };
+
+  // Handler para crear o modificar un Gasto
+  const handleSubmitExpense = async (e: React.FormEvent) => {
     e.preventDefault();
     if (readOnly) return;
     const amountNum = parseFloat(expMonto);
-    if (isNaN(amountNum) || amountNum <= 0) {
-      alert("Por favor ingresa un monto válido mayor a 0.");
+    if (isNaN(amountNum) || amountNum < 0) {
+      alert("Introduce un importe válido (0 si no te costó nada).");
       return;
     }
 
     const firm = expEmpresa === "Otra" ? expEmpresaCustom.trim() || "Otra" : expEmpresa;
     const matchingAccount = accounts.find((a) => a.id === expCuentaId);
 
-    const saved = await saveExpenseRecord({
+    const fields = {
       userId,
       fecha: expFecha,
       empresa: firm,
       tipo: expTipo,
       cuentaId: expCuentaId || undefined,
-      cuentaAlias: matchingAccount ? matchingAccount.alias || matchingAccount.nombre : undefined,
+      cuentaAlias: matchingAccount
+        ? matchingAccount.alias || matchingAccount.nombre
+        : expCuentaId
+        ? editingExpense?.cuentaAlias
+        : undefined,
       monto: amountNum,
       notas: expNotas.trim() || undefined,
-    });
+    };
 
-    setExpenses((prev) => [saved, ...prev]);
+    if (editingExpense) {
+      const updated = await updateExpenseRecord({ ...editingExpense, ...fields });
+      if (!updated) {
+        alert("No se pudo guardar el cambio. Inténtalo de nuevo.");
+        return;
+      }
+      setExpenses((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+    } else {
+      const { record: saved, uploaded } = await saveExpenseRecord(fields);
+      setExpenses((prev) => [saved, ...prev]);
+      if (!uploaded) setPending((n) => n + 1);
+    }
     setShowExpenseModal(false);
-    setExpMonto("");
-    setExpNotas("");
-    setExpCuentaId("");
   };
 
   // Handler para crear Payout
@@ -162,7 +206,7 @@ export function ExpensesManager({
     const firm = payEmpresa === "Otra" ? payEmpresaCustom.trim() || "Otra" : payEmpresa;
     const matchingAccount = accounts.find((a) => a.id === payCuentaId);
 
-    const saved = await savePayoutRecord({
+    const { record: saved, uploaded } = await savePayoutRecord({
       userId,
       fecha: payFecha,
       empresa: firm,
@@ -174,6 +218,7 @@ export function ExpensesManager({
     });
 
     setPayouts((prev) => [saved, ...prev]);
+    if (!uploaded) setPending((n) => n + 1);
     setShowPayoutModal(false);
     setPayMonto("");
     setPayNotas("");
@@ -184,7 +229,10 @@ export function ExpensesManager({
   const handleDeleteExpense = async (id: string) => {
     if (readOnly) return;
     if (!window.confirm("¿Seguro que deseas eliminar este registro de gasto?")) return;
-    await deleteExpenseRecord(userId, id);
+    if (!(await deleteExpenseRecord(userId, id))) {
+      alert("No se pudo eliminar. Inténtalo de nuevo.");
+      return;
+    }
     setExpenses((prev) => prev.filter((e) => e.id !== id));
   };
 
@@ -192,7 +240,10 @@ export function ExpensesManager({
   const handleDeletePayout = async (id: string) => {
     if (readOnly) return;
     if (!window.confirm("¿Seguro que deseas eliminar este registro de cobro / payout?")) return;
-    await deletePayoutRecord(userId, id);
+    if (!(await deletePayoutRecord(userId, id))) {
+      alert("No se pudo eliminar. Inténtalo de nuevo.");
+      return;
+    }
     setPayouts((prev) => prev.filter((p) => p.id !== id));
   };
 
@@ -260,6 +311,13 @@ export function ExpensesManager({
     });
   }, [expenses, payouts, activeTab, selectedFirmFilter, searchQuery]);
 
+  const visiblePending = pendingExpenses.filter((p) => {
+    if (activeTab === "payouts") return false;
+    if (selectedFirmFilter !== "all" && p.empresa !== selectedFirmFilter) return false;
+    const query = searchQuery.trim().toLowerCase();
+    return !query || `${p.empresa} ${p.cuentaAlias} ${CATEGORY_LABELS[p.tipo]}`.toLowerCase().includes(query);
+  });
+
   const uniqueFirms = React.useMemo(() => {
     const set = new Set<string>();
     expenses.forEach((e) => e.empresa && set.add(e.empresa));
@@ -279,6 +337,27 @@ export function ExpensesManager({
         </div>
       )}
 
+      {(failed || pending > 0) && (
+        <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-800 dark:text-amber-300 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            <span>
+              {failed && "No se ha podido leer la base de datos, así que puede faltar información. "}
+              {pending > 0 &&
+                `${pending} ${pending === 1 ? "registro está" : "registros están"} solo en este navegador: no borres sus datos hasta que se suban.`}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={loadData}
+            disabled={loading}
+            className="px-3 py-1.5 rounded-lg font-semibold bg-amber-500 hover:bg-amber-600 text-white disabled:opacity-60 shrink-0 cursor-pointer"
+          >
+            Reintentar
+          </button>
+        </div>
+      )}
+
       {/* Top Header & Actions */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
@@ -294,7 +373,7 @@ export function ExpensesManager({
         {!readOnly && (
           <div className="flex items-center gap-2 shrink-0">
             <button
-              onClick={() => setShowExpenseModal(true)}
+              onClick={() => openExpenseForm()}
               className="flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 border border-rose-500/20 transition-all shadow-sm"
             >
               <Plus className="h-3.5 w-3.5" />
@@ -598,8 +677,16 @@ export function ExpensesManager({
           </div>
         </div>
 
+        {pendingExpenses.length > 0 && (
+          <p className="text-xs text-amber-700 dark:text-amber-400 flex items-center gap-1.5">
+            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+            {pendingExpenses.length === 1 ? "1 pago sin precio" : `${pendingExpenses.length} pagos sin precio`}. Los totales
+            no están completos hasta que los añadas.
+          </p>
+        )}
+
         {/* Data Table */}
-        {unifiedList.length === 0 ? (
+        {unifiedList.length === 0 && visiblePending.length === 0 ? (
           <div className="py-12 text-center space-y-3">
             <div className="mx-auto w-12 h-12 rounded-full bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-slate-400">
               <FileSpreadsheet className="h-6 w-6" />
@@ -615,7 +702,7 @@ export function ExpensesManager({
             {!readOnly && (
               <div className="flex items-center justify-center gap-2 pt-2">
                 <button
-                  onClick={() => setShowExpenseModal(true)}
+                  onClick={() => openExpenseForm()}
                   className="px-3 py-1.5 rounded-lg text-xs font-medium bg-rose-500/10 text-rose-500 hover:bg-rose-500/20"
                 >
                   + Registrar Primer Gasto
@@ -644,6 +731,29 @@ export function ExpensesManager({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
+                {visiblePending.map((p) => (
+                  <tr key={`pend-${p.cuentaId}`} className="bg-amber-500/5">
+                    <td className="py-3 px-3 font-mono text-slate-600 dark:text-slate-300">{p.fecha}</td>
+                    <td className="py-3 px-3">
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-400">
+                        {CATEGORY_LABELS[p.tipo]}
+                      </span>
+                    </td>
+                    <td className="py-3 px-3 font-medium text-slate-800 dark:text-slate-200">{p.empresa}</td>
+                    <td className="py-3 px-3 text-slate-500 dark:text-slate-400">{p.cuentaAlias}</td>
+                    <td className="py-3 px-3 text-slate-400">—</td>
+                    <td className="py-3 px-3 text-right font-semibold text-amber-700 dark:text-amber-400">Pendiente</td>
+                    <td className="py-3 px-3 text-center">
+                      <button
+                        type="button"
+                        onClick={() => openExpenseForm(p)}
+                        className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-amber-500 hover:bg-amber-600 text-white whitespace-nowrap cursor-pointer"
+                      >
+                        Añadir precio
+                      </button>
+                    </td>
+                  </tr>
+                ))}
                 {unifiedList.map((item) => {
                   const isExpense = item.itemType === "expense";
                   return (
@@ -690,7 +800,16 @@ export function ExpensesManager({
                         ${item.monto.toLocaleString("es-ES", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                       </td>
                       {!readOnly && (
-                        <td className="py-3 px-3 text-center">
+                        <td className="py-3 px-3 text-center whitespace-nowrap">
+                          {isExpense && (
+                            <button
+                              onClick={() => openExpenseForm(expenses.find((x) => x.id === item.id))}
+                              title="Editar gasto"
+                              className="p-1 rounded text-slate-400 hover:text-blue-500 hover:bg-blue-500/10 transition-colors"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </button>
+                          )}
                           <button
                             onClick={() =>
                               isExpense
@@ -730,7 +849,7 @@ export function ExpensesManager({
                 </div>
                 <div>
                   <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                    Registrar Gasto de Fondeo
+                    {editingExpense ? "Editar Gasto" : "Registrar Gasto de Fondeo"}
                   </h3>
                   <p className="text-[11px] text-slate-400">
                     Suma a tu inversión total y cálculo de ROI
@@ -745,7 +864,7 @@ export function ExpensesManager({
               </button>
             </div>
 
-            <form onSubmit={handleCreateExpense} className="space-y-4 text-xs">
+            <form onSubmit={handleSubmitExpense} className="space-y-4 text-xs">
               {/* Fecha e Importe */}
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1">
@@ -769,6 +888,8 @@ export function ExpensesManager({
                     type="number"
                     step="0.01"
                     required
+                    min="0"
+                    autoFocus
                     placeholder="ej: 35.00"
                     value={expMonto}
                     onChange={(e) => setExpMonto(e.target.value)}
