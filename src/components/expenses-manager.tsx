@@ -6,7 +6,6 @@ import {
   ExpenseRecord,
   PayoutRecord,
   ExpenseCategory,
-  FinanceSummary,
   CATEGORY_LABELS,
   POPULAR_FIRMS,
   fetchUserFinances,
@@ -17,35 +16,39 @@ import {
   deleteExpenseRecord,
   savePayoutRecord,
   deletePayoutRecord,
-  calculateFinanceSummary,
+  markPayoutCollected,
+  calculateByCategory,
 } from "@/lib/expenses";
+import {
+  EXAM_STATUS_LABELS,
+  ExamStatus,
+  ExamStatuses,
+  calculateFundingByFirm,
+  calculateFundingStats,
+  calculateOutOfPocket,
+  fetchExamStatuses,
+  isCollected,
+  isExam,
+  saveExamStatus,
+  suggestExamStatus,
+} from "@/lib/funding";
+import { FundingOverview } from "./funding-overview";
 import { Account } from "@/lib/operations";
 import { madridTodayKey } from "@/lib/trading-day";
 import {
-  Wallet,
   DollarSign,
-  TrendingUp,
-  TrendingDown,
-  Percent,
   Plus,
   Trash2,
   Pencil,
-  Calendar,
-  Building2,
   Tag,
   AlertCircle,
-  CheckCircle2,
   FileSpreadsheet,
   ArrowUpRight,
   ArrowDownRight,
-  Filter,
   Search,
   Receipt,
   X,
   CreditCard,
-  PiggyBank,
-  ShieldCheck,
-  Flame,
 } from "lucide-react";
 
 interface ExpensesManagerProps {
@@ -72,6 +75,7 @@ export function ExpensesManager({
   const [loading, setLoading] = React.useState<boolean>(true);
   const [pending, setPending] = React.useState(0);
   const [failed, setFailed] = React.useState(false);
+  const [exams, setExams] = React.useState<ExamStatuses>({ statuses: {}, state: "ok" });
 
   // Modals state
   const [showExpenseModal, setShowExpenseModal] = React.useState(false);
@@ -95,9 +99,10 @@ export function ExpensesManager({
   const [payMonto, setPayMonto] = React.useState("");
   const [payMetodo, setPayMetodo] = React.useState("Transferencia Bancaria");
   const [payNotas, setPayNotas] = React.useState("");
+  const [payEstado, setPayEstado] = React.useState<"en_proceso" | "cobrado">("cobrado");
 
   // Filter states
-  const [activeTab, setActiveTab] = React.useState<"all" | "expenses" | "payouts">("all");
+  const [activeTab, setActiveTab] = React.useState<"all" | "exams" | "expenses" | "payouts">("all");
   const [selectedFirmFilter, setSelectedFirmFilter] = React.useState<string>("all");
   const [searchQuery, setSearchQuery] = React.useState("");
 
@@ -106,11 +111,15 @@ export function ExpensesManager({
     if (!userId) return;
     setLoading(true);
     try {
-      const data = await fetchUserFinances(userId, !readOnly);
+      const [data, examData] = await Promise.all([
+        fetchUserFinances(userId, !readOnly),
+        fetchExamStatuses(userId),
+      ]);
+      setExams(examData);
       setExpenses(data.expenses);
       setPayouts(data.payouts);
       setPending(data.pending);
-      setFailed(data.failed);
+      setFailed(data.failed || examData.state === "failed");
     } catch (err) {
       console.error("Error loading finances:", err);
       setFailed(true);
@@ -124,9 +133,11 @@ export function ExpensesManager({
   }, [loadData]);
 
   // Cálculos consolidados
-  const summary: FinanceSummary = React.useMemo(() => {
-    return calculateFinanceSummary(expenses, payouts);
-  }, [expenses, payouts]);
+  const { statuses } = exams;
+  const stats = React.useMemo(() => calculateFundingStats(expenses, payouts, statuses), [expenses, payouts, statuses]);
+  const byFirm = React.useMemo(() => calculateFundingByFirm(expenses, payouts, statuses), [expenses, payouts, statuses]);
+  const outOfPocket = React.useMemo(() => calculateOutOfPocket(expenses, payouts), [expenses, payouts]);
+  const byCategory = React.useMemo(() => calculateByCategory(expenses), [expenses]);
 
   // Cuentas sin precio. Solo con los gastos ya cargados: si no, parecería que faltan todos.
   const pendingExpenses = React.useMemo(
@@ -214,6 +225,7 @@ export function ExpensesManager({
       cuentaAlias: matchingAccount ? matchingAccount.alias || matchingAccount.nombre : undefined,
       monto: amountNum,
       metodo: payMetodo.trim() || undefined,
+      estado: payEstado,
       notas: payNotas.trim() || undefined,
     });
 
@@ -223,6 +235,26 @@ export function ExpensesManager({
     setPayMonto("");
     setPayNotas("");
     setPayCuentaId("");
+    setPayEstado("cobrado");
+  };
+
+  const handleExamStatus = async (expenseId: string, estado: ExamStatus) => {
+    if (readOnly) return;
+    if (!(await saveExamStatus(userId, expenseId, estado))) {
+      alert("No se pudo guardar el estado. Inténtalo de nuevo.");
+      return;
+    }
+    setExams((prev) => ({ ...prev, statuses: { ...prev.statuses, [expenseId]: estado } }));
+  };
+
+  const handlePayoutCollected = async (payout: PayoutRecord) => {
+    if (readOnly) return;
+    const updated = await markPayoutCollected(payout, madridTodayKey());
+    if (!updated) {
+      alert("No se pudo marcar como cobrado. Inténtalo de nuevo.");
+      return;
+    }
+    setPayouts((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
   };
 
   // Handler eliminar Gasto
@@ -239,7 +271,7 @@ export function ExpensesManager({
   // Handler eliminar Payout
   const handleDeletePayout = async (id: string) => {
     if (readOnly) return;
-    if (!window.confirm("¿Seguro que deseas eliminar este registro de cobro / payout?")) return;
+    if (!window.confirm("¿Seguro que deseas eliminar este retiro?")) return;
     if (!(await deletePayoutRecord(userId, id))) {
       alert("No se pudo eliminar. Inténtalo de nuevo.");
       return;
@@ -257,13 +289,16 @@ export function ExpensesManager({
     monto: number;
     cuentaAlias?: string;
     notas?: string;
+    exam?: ExpenseRecord;
+    inProcess?: PayoutRecord;
   };
 
   const unifiedList: UnifiedItem[] = React.useMemo(() => {
     const list: UnifiedItem[] = [];
 
-    if (activeTab === "all" || activeTab === "expenses") {
+    if (activeTab !== "payouts") {
       expenses.forEach((e) => {
+        if (activeTab === "exams" && !isExam(e)) return;
         list.push({
           id: e.id,
           itemType: "expense",
@@ -273,6 +308,7 @@ export function ExpensesManager({
           monto: e.monto,
           cuentaAlias: e.cuentaAlias,
           notas: e.notas,
+          exam: isExam(e) ? e : undefined,
         });
       });
     }
@@ -284,10 +320,11 @@ export function ExpensesManager({
           itemType: "payout",
           fecha: p.fecha,
           empresa: p.empresa || "Sin Empresa",
-          tipoLabel: p.metodo ? `Cobro (${p.metodo})` : "Retiro / Payout",
+          tipoLabel: p.metodo ? `Retiro (${p.metodo})` : "Retiro",
           monto: p.monto,
           cuentaAlias: p.cuentaAlias,
           notas: p.notas,
+          inProcess: isCollected(p) ? undefined : p,
         });
       });
     }
@@ -313,6 +350,7 @@ export function ExpensesManager({
 
   const visiblePending = pendingExpenses.filter((p) => {
     if (activeTab === "payouts") return false;
+    if (activeTab === "exams" && p.tipo !== "evaluacion" && p.tipo !== "reset") return false;
     if (selectedFirmFilter !== "all" && p.empresa !== selectedFirmFilter) return false;
     const query = searchQuery.trim().toLowerCase();
     return !query || `${p.empresa} ${p.cuentaAlias} ${CATEGORY_LABELS[p.tipo]}`.toLowerCase().includes(query);
@@ -332,7 +370,7 @@ export function ExpensesManager({
         <div className="flex items-center gap-3 px-4 py-3 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-600 dark:text-amber-400 text-xs">
           <AlertCircle className="h-4 w-4 shrink-0" />
           <span>
-            Visualizando gastos y rentabilidad de <strong>{traderName || "otro trader"}</strong>. Modo solo lectura activado.
+            Viendo el fondeo de <strong>{traderName || "otro trader"}</strong>. Modo solo lectura activado.
           </span>
         </div>
       )}
@@ -358,15 +396,25 @@ export function ExpensesManager({
         </div>
       )}
 
+      {exams.state === "missing" && !readOnly && (
+        <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-800 dark:text-amber-300 flex items-center gap-2">
+          <AlertCircle className="h-4 w-4 shrink-0" />
+          <span>
+            Falta preparar la base de datos: ejecuta <strong>supabase_fondeo.sql</strong> en el SQL Editor de Supabase. Hasta
+            entonces todos los exámenes salen «en curso» y no se puede cambiar su estado.
+          </span>
+        </div>
+      )}
+
       {/* Top Header & Actions */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h2 className="text-xl font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
             <Receipt className="h-6 w-6 text-emerald-500" />
-            Gastos & Rentabilidad (ROI)
+            Fondeo
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Control exacto de tu inversión en cuentas de fondeo (pruebas, resets, activaciones) frente a tus retiros reales cobrados.
+            Exámenes, cuentas fondeadas, retiros y lo que te ha costado todo.
           </p>
         </div>
 
@@ -384,182 +432,13 @@ export function ExpensesManager({
               className="flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold bg-emerald-500 hover:bg-emerald-600 text-white shadow-sm shadow-emerald-500/25 transition-all"
             >
               <DollarSign className="h-3.5 w-3.5" />
-              <span>Registrar Cobro / Payout</span>
+              <span>Registrar Retiro</span>
             </button>
           </div>
         )}
       </div>
 
-      {/* ─── Financial KPI Cards ─── */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        {/* Total Invertido (Gastos) */}
-        <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm relative overflow-hidden">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span className="font-medium">Inversión Total en Fondeo</span>
-            <div className="p-1.5 rounded-lg bg-rose-500/10 text-rose-500">
-              <TrendingDown className="h-4 w-4" />
-            </div>
-          </div>
-          <div className="mt-2 text-2xl font-black font-mono text-slate-900 dark:text-slate-100">
-            ${summary.totalExpenses.toLocaleString("es-ES", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-          </div>
-          <div className="mt-1 flex items-center justify-between text-[11px] text-slate-400">
-            <span>{expenses.length} registros de gasto</span>
-            <span className="text-rose-500 font-semibold">Coste Total</span>
-          </div>
-        </div>
-
-        {/* Total Cobrado (Payouts) */}
-        <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm relative overflow-hidden">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span className="font-medium">Total Cobrado (Payouts)</span>
-            <div className="p-1.5 rounded-lg bg-emerald-500/10 text-emerald-500">
-              <TrendingUp className="h-4 w-4" />
-            </div>
-          </div>
-          <div className="mt-2 text-2xl font-black font-mono text-emerald-600 dark:text-emerald-400">
-            ${summary.totalPayouts.toLocaleString("es-ES", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-          </div>
-          <div className="mt-1 flex items-center justify-between text-[11px] text-slate-400">
-            <span>{payouts.length} retiros cobrados</span>
-            <span className="text-emerald-500 font-semibold">En Tu Bolsillo</span>
-          </div>
-        </div>
-
-        {/* Beneficio Neto Real */}
-        <div
-          className={`p-4 rounded-2xl bg-white dark:bg-slate-900 border shadow-sm relative overflow-hidden ${
-            summary.netProfit >= 0
-              ? "border-emerald-500/30 dark:border-emerald-500/20"
-              : "border-amber-500/30 dark:border-amber-500/20"
-          }`}
-        >
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span className="font-medium">Beneficio Neto Real</span>
-            <div
-              className={`p-1.5 rounded-lg ${
-                summary.netProfit >= 0
-                  ? "bg-emerald-500/10 text-emerald-500"
-                  : "bg-amber-500/10 text-amber-500"
-              }`}
-            >
-              <PiggyBank className="h-4 w-4" />
-            </div>
-          </div>
-          <div
-            className={`mt-2 text-2xl font-black font-mono ${
-              summary.netProfit >= 0
-                ? "text-emerald-600 dark:text-emerald-400"
-                : "text-amber-600 dark:text-amber-400"
-            }`}
-          >
-            {summary.netProfit >= 0 ? "+" : ""}
-            ${summary.netProfit.toLocaleString("es-ES", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-          </div>
-          <div className="mt-1 flex items-center justify-between text-[11px]">
-            <span className="text-slate-400">Retiros - Gastos</span>
-            <span
-              className={`px-1.5 py-0.5 rounded font-bold uppercase text-[9px] ${
-                summary.netProfit >= 0
-                  ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                  : "bg-amber-500/15 text-amber-600 dark:text-amber-400"
-              }`}
-            >
-              {summary.netProfit >= 0 ? "✓ Rentable" : "En Recuperación"}
-            </span>
-          </div>
-        </div>
-
-        {/* Retorno de Inversión (ROI) */}
-        <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm relative overflow-hidden">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span className="font-medium">Retorno de Inversión (ROI)</span>
-            <div className="p-1.5 rounded-lg bg-cyan-500/10 text-cyan-500">
-              <Percent className="h-4 w-4" />
-            </div>
-          </div>
-          <div
-            className={`mt-2 text-2xl font-black font-mono ${
-              summary.roiPercentage >= 0
-                ? "text-emerald-600 dark:text-emerald-400"
-                : "text-rose-600 dark:text-rose-400"
-            }`}
-          >
-            {summary.roiPercentage >= 0 ? "+" : ""}
-            {summary.roiPercentage.toFixed(1)}%
-          </div>
-          <div className="mt-1 flex items-center justify-between text-[11px] text-slate-400">
-            <span>Factor Retorno:</span>
-            <span className="font-mono font-bold text-slate-900 dark:text-slate-200">
-              ${summary.recoveryRatio.toFixed(2)} por $1
-            </span>
-          </div>
-        </div>
-      </div>
-
-      {/* ─── Desgloses Visuales: Por Empresa y Por Tipo de Gasto ─── */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        {/* Desglose por Empresa de Fondeo */}
-        <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-              <Building2 className="h-4 w-4 text-emerald-500" />
-              Rentabilidad por Empresa (Prop Firm)
-            </h3>
-            <span className="text-[11px] text-slate-400">
-              {Object.keys(summary.byFirm).length} empresas registradas
-            </span>
-          </div>
-
-          {Object.keys(summary.byFirm).length === 0 ? (
-            <div className="py-8 text-center text-xs text-slate-400">
-              No hay movimientos registrados para calcular el balance por empresa.
-            </div>
-          ) : (
-            <div className="space-y-3">
-              {Object.values(summary.byFirm).map((firm) => {
-                const isPositive = firm.netProfit >= 0;
-                return (
-                  <div
-                    key={firm.empresa}
-                    className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800 space-y-2"
-                  >
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-bold text-slate-900 dark:text-slate-100">
-                        {firm.empresa}
-                      </span>
-                      <span
-                        className={`font-mono font-bold ${
-                          isPositive ? "text-emerald-500" : "text-amber-500"
-                        }`}
-                      >
-                        {isPositive ? "+" : ""}${firm.netProfit.toLocaleString("es-ES", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                        <span className="text-[10px] ml-1 opacity-70">
-                          ({isPositive ? "+" : ""}{firm.roi.toFixed(0)}% ROI)
-                        </span>
-                      </span>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-2 text-[11px]">
-                      <div className="flex items-center justify-between px-2 py-1 rounded bg-rose-500/5 border border-rose-500/10">
-                        <span className="text-rose-500/80">Gastado ({firm.expensesCount}):</span>
-                        <span className="font-mono font-medium text-rose-600 dark:text-rose-400">
-                          ${firm.expenses.toLocaleString("es-ES", { minimumFractionDigits: 2 })}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between px-2 py-1 rounded bg-emerald-500/5 border border-emerald-500/10">
-                        <span className="text-emerald-500/80">Cobrado ({firm.payoutsCount}):</span>
-                        <span className="font-mono font-medium text-emerald-600 dark:text-emerald-400">
-                          ${firm.payouts.toLocaleString("es-ES", { minimumFractionDigits: 2 })}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
+      <FundingOverview stats={stats} byFirm={byFirm} outOfPocket={outOfPocket} />
 
         {/* Desglose por Tipo de Gasto */}
         <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
@@ -569,19 +448,19 @@ export function ExpensesManager({
               Distribución de Gastos por Categoría
             </h3>
             <span className="text-[11px] text-slate-400">
-              Total: ${summary.totalExpenses.toLocaleString("es-ES", { minimumFractionDigits: 2 })}
+              Total: ${stats.gastado.toLocaleString("es-ES", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
             </span>
           </div>
 
-          {summary.totalExpenses === 0 ? (
+          {stats.gastado === 0 ? (
             <div className="py-8 text-center text-xs text-slate-400">
               No se han registrado gastos de cuentas todavía.
             </div>
           ) : (
             <div className="space-y-2.5">
-              {Object.values(summary.byCategory).map((cat) => {
+              {byCategory.map((cat) => {
                 const percentage =
-                  summary.totalExpenses > 0 ? (cat.total / summary.totalExpenses) * 100 : 0;
+                  stats.gastado > 0 ? (cat.total / stats.gastado) * 100 : 0;
                 return (
                   <div key={cat.categoria} className="space-y-1">
                     <div className="flex items-center justify-between text-xs">
@@ -590,7 +469,7 @@ export function ExpensesManager({
                         {cat.label} ({cat.count})
                       </span>
                       <span className="font-mono font-medium text-slate-900 dark:text-slate-100">
-                        ${cat.total.toLocaleString("es-ES", { minimumFractionDigits: 2 })}
+                        ${cat.total.toLocaleString("es-ES", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                         <span className="text-slate-400 text-[10px] ml-1">
                           ({percentage.toFixed(1)}%)
                         </span>
@@ -608,7 +487,6 @@ export function ExpensesManager({
             </div>
           )}
         </div>
-      </div>
 
       {/* ─── Tabla y Filtro de Movimientos ─── */}
       <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
@@ -626,6 +504,16 @@ export function ExpensesManager({
               Todos ({expenses.length + payouts.length})
             </button>
             <button
+              onClick={() => setActiveTab("exams")}
+              className={`px-3 py-1.5 rounded-lg transition-all ${
+                activeTab === "exams"
+                  ? "bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-sm"
+                  : "text-slate-500 dark:text-slate-400 hover:text-slate-700"
+              }`}
+            >
+              Exámenes ({stats.comprados})
+            </button>
+            <button
               onClick={() => setActiveTab("expenses")}
               className={`px-3 py-1.5 rounded-lg transition-all ${
                 activeTab === "expenses"
@@ -633,7 +521,7 @@ export function ExpensesManager({
                   : "text-slate-500 dark:text-slate-400 hover:text-slate-700"
               }`}
             >
-              Solo Gastos ({expenses.length})
+              Gastos ({expenses.length})
             </button>
             <button
               onClick={() => setActiveTab("payouts")}
@@ -643,7 +531,7 @@ export function ExpensesManager({
                   : "text-slate-500 dark:text-slate-400 hover:text-slate-700"
               }`}
             >
-              Solo Payouts ({payouts.length})
+              Retiros ({payouts.length})
             </button>
           </div>
 
@@ -711,7 +599,7 @@ export function ExpensesManager({
                   onClick={() => setShowPayoutModal(true)}
                   className="px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-500/10 text-emerald-500 hover:bg-emerald-500/20"
                 >
-                  + Registrar Primer Payout
+                  + Registrar Primer Retiro
                 </button>
               </div>
             )}
@@ -725,6 +613,7 @@ export function ExpensesManager({
                   <th className="py-2.5 px-3">Tipo / Concepto</th>
                   <th className="py-2.5 px-3">Empresa</th>
                   <th className="py-2.5 px-3">Cuenta Asociada</th>
+                  <th className="py-2.5 px-3">Estado</th>
                   <th className="py-2.5 px-3">Notas</th>
                   <th className="py-2.5 px-3 text-right">Monto ($)</th>
                   {!readOnly && <th className="py-2.5 px-3 text-center">Acción</th>}
@@ -742,6 +631,7 @@ export function ExpensesManager({
                     <td className="py-3 px-3 font-medium text-slate-800 dark:text-slate-200">{p.empresa}</td>
                     <td className="py-3 px-3 text-slate-500 dark:text-slate-400">{p.cuentaAlias}</td>
                     <td className="py-3 px-3 text-slate-400">—</td>
+                    <td className="py-3 px-3 text-slate-400">—</td>
                     <td className="py-3 px-3 text-right font-semibold text-amber-700 dark:text-amber-400">Pendiente</td>
                     <td className="py-3 px-3 text-center">
                       <button
@@ -756,6 +646,11 @@ export function ExpensesManager({
                 ))}
                 {unifiedList.map((item) => {
                   const isExpense = item.itemType === "expense";
+                  const { exam, inProcess } = item;
+                  const examStatus = exam ? statuses[exam.id] ?? "en_curso" : null;
+                  const canEditExam = !readOnly && exams.state === "ok";
+                  const suggested =
+                    exam && canEditExam && examStatus === "en_curso" ? suggestExamStatus(exam, accounts) : null;
                   return (
                     <tr
                       key={item.id}
@@ -785,6 +680,55 @@ export function ExpensesManager({
                       </td>
                       <td className="py-3 px-3 text-slate-500 dark:text-slate-400">
                         {item.cuentaAlias || "—"}
+                      </td>
+                      <td className="py-3 px-3 text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                        {exam && examStatus ? (
+                          canEditExam ? (
+                            <div className="flex items-center gap-1.5">
+                              <select
+                                aria-label="Estado del examen"
+                                value={examStatus}
+                                onChange={(e) => handleExamStatus(exam.id, e.target.value as ExamStatus)}
+                                className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 cursor-pointer"
+                              >
+                                {Object.entries(EXAM_STATUS_LABELS).map(([value, label]) => (
+                                  <option key={value} value={value}>
+                                    {label}
+                                  </option>
+                                ))}
+                              </select>
+                              {suggested && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleExamStatus(exam.id, suggested)}
+                                  title="Lo indica la cuenta vinculada. Pulsa para confirmarlo."
+                                  className="px-2 py-1 rounded-lg text-[11px] font-semibold bg-amber-500/15 text-amber-700 dark:text-amber-400 hover:bg-amber-500/25 cursor-pointer"
+                                >
+                                  ¿{EXAM_STATUS_LABELS[suggested]}?
+                                </button>
+                              )}
+                            </div>
+                          ) : (
+                            EXAM_STATUS_LABELS[examStatus]
+                          )
+                        ) : inProcess ? (
+                          readOnly ? (
+                            "En proceso"
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => handlePayoutCollected(inProcess)}
+                              title="Lo marca como cobrado con fecha de hoy"
+                              className="px-2 py-1 rounded-lg text-[11px] font-semibold bg-amber-500/15 text-amber-700 dark:text-amber-400 hover:bg-amber-500/25 cursor-pointer"
+                            >
+                              En proceso · marcar cobrado
+                            </button>
+                          )
+                        ) : isExpense ? (
+                          "—"
+                        ) : (
+                          "Cobrado"
+                        )}
                       </td>
                       <td className="py-3 px-3 text-slate-500 dark:text-slate-400 max-w-xs truncate">
                         {item.notas || "—"}
@@ -1017,10 +961,10 @@ export function ExpensesManager({
                 </div>
                 <div>
                   <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                    Registrar Cobro / Retiro (Payout)
+                    Registrar Retiro
                   </h3>
                   <p className="text-[11px] text-slate-400">
-                    Beneficio real cobrado que aumenta tu rentabilidad
+                    Los que están en proceso no suman hasta que los cobras
                   </p>
                 </div>
               </div>
@@ -1037,7 +981,7 @@ export function ExpensesManager({
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1">
                   <label className="text-slate-600 dark:text-slate-400 font-medium">
-                    Fecha del Cobro
+                    Fecha
                   </label>
                   <input
                     type="date"
@@ -1050,7 +994,7 @@ export function ExpensesManager({
 
                 <div className="space-y-1">
                   <label className="text-slate-600 dark:text-slate-400 font-medium">
-                    Importe Cobrado ($ USD) *
+                    Importe ($ USD) *
                   </label>
                   <input
                     type="number"
@@ -1090,6 +1034,22 @@ export function ExpensesManager({
                     className="mt-2 w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100"
                   />
                 )}
+              </div>
+
+              {/* Estado */}
+              <div className="space-y-1">
+                <label htmlFor="pay-estado" className="text-slate-600 dark:text-slate-400 font-medium">
+                  Estado
+                </label>
+                <select
+                  id="pay-estado"
+                  value={payEstado}
+                  onChange={(e) => setPayEstado(e.target.value as "en_proceso" | "cobrado")}
+                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                >
+                  <option value="cobrado">Cobrado</option>
+                  {exams.state === "ok" && <option value="en_proceso">En proceso (solicitado, sin recibir)</option>}
+                </select>
               </div>
 
               {/* Cuenta de Origen */}
@@ -1157,7 +1117,7 @@ export function ExpensesManager({
                   type="submit"
                   className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white font-semibold shadow-sm shadow-emerald-500/25"
                 >
-                  Guardar Cobro / Payout
+                  Guardar Retiro
                 </button>
               </div>
             </form>

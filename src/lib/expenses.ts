@@ -33,37 +33,16 @@ export interface PayoutRecord {
   cuentaAlias?: string;
   monto: number; // en USD
   metodo?: string; // Transferencia, Wise, Cripto, Deel, etc.
+  estado?: "en_proceso" | "cobrado"; // sin valor = cobrado
   notas?: string;
   createdAt: string;
 }
 
-export interface FinanceSummary {
-  totalExpenses: number;
-  totalPayouts: number;
-  netProfit: number;
-  roiPercentage: number;
-  recoveryRatio: number; // payouts / expenses
-  byFirm: Record<
-    string,
-    {
-      empresa: string;
-      expenses: number;
-      payouts: number;
-      netProfit: number;
-      roi: number;
-      expensesCount: number;
-      payoutsCount: number;
-    }
-  >;
-  byCategory: Record<
-    ExpenseCategory,
-    {
-      categoria: ExpenseCategory;
-      label: string;
-      total: number;
-      count: number;
-    }
-  >;
+export interface CategoryTotal {
+  categoria: ExpenseCategory;
+  label: string;
+  total: number;
+  count: number;
 }
 
 export const CATEGORY_LABELS: Record<ExpenseCategory, string> = {
@@ -91,7 +70,7 @@ export const POPULAR_FIRMS = [
 
 // ─── ALMACENAMIENTO ─────────────────────────────────────────────────
 // Los gastos viven en Supabase. El navegador solo guarda los registros PENDIENTES de subir
-// (los de antes de existir las tablas, o los creados sin conexión); se suben al abrir Gastos.
+// (los de antes de existir las tablas, o los creados sin conexión); se suben al abrir Fondeo.
 
 type Kind = "expenses" | "payouts";
 type RecordOf<K extends Kind> = K extends "expenses" ? ExpenseRecord : PayoutRecord;
@@ -126,7 +105,11 @@ function toRow(kind: Kind, r: ExpenseRecord | PayoutRecord, userId: string): Rec
     created_at: r.createdAt || new Date().toISOString(),
     ...(kind === "expenses"
       ? { tipo: (r as ExpenseRecord).tipo }
-      : { metodo: (r as PayoutRecord).metodo || null }),
+      : {
+          metodo: (r as PayoutRecord).metodo || null,
+          // "cobrado" es el valor por defecto de la columna
+          ...((r as PayoutRecord).estado === "en_proceso" ? { estado: "en_proceso" } : {}),
+        }),
   };
 }
 
@@ -138,6 +121,7 @@ function fromRow<K extends Kind>(row: Record<string, unknown>): RecordOf<K> {
     empresa: row.empresa,
     tipo: row.tipo ?? undefined,
     metodo: row.metodo ?? undefined,
+    estado: row.estado ?? undefined,
     cuentaId: row.cuenta_id ?? undefined,
     cuentaAlias: row.cuenta_alias ?? undefined,
     monto: Number(row.monto) || 0,
@@ -247,6 +231,28 @@ export async function updateExpenseRecord(record: ExpenseRecord): Promise<Expens
   return record;
 }
 
+/** Pasa un retiro de "en proceso" a cobrado en la fecha dada. Devuelve null si no se ha podido guardar. */
+export async function markPayoutCollected(record: PayoutRecord, fecha: string): Promise<PayoutRecord | null> {
+  const collected: PayoutRecord = { ...record, estado: "cobrado", fecha };
+  const key = pendingKey("payouts", record.userId);
+  const pending = readLocal<"payouts">(key);
+  if (pending.some((r) => r.id === record.id)) {
+    localStorage.setItem(key, JSON.stringify(pending.map((r) => (r.id === record.id ? collected : r))));
+    return collected;
+  }
+  const { data, error } = await createClient()
+    .from(TABLES.payouts)
+    .update({ estado: "cobrado", fecha })
+    .eq("id", record.id)
+    .eq("user_id", record.userId)
+    .select("id");
+  if (error || !data?.length) {
+    console.error("[StateTrading] No se pudo marcar el retiro como cobrado:", error);
+    return null;
+  }
+  return collected;
+}
+
 /** Devuelve false si no se ha podido borrar. */
 async function deleteRecord(kind: Kind, userId: string, id: string): Promise<boolean> {
   const key = pendingKey(kind, userId);
@@ -327,82 +333,16 @@ export function findPendingExpenses(accounts: Account[], expenses: ExpenseRecord
   return pending.sort((a, b) => b.fecha.localeCompare(a.fecha));
 }
 
-// ─── CÁLCULOS ESTADÍSTICOS Y MÉTRICAS DE RENTABILIDAD ────────────────
+// ─── GASTO POR CATEGORÍA (el resto de cifras está en funding.ts) ─────
 
-export function calculateFinanceSummary(
-  expenses: ExpenseRecord[],
-  payouts: PayoutRecord[]
-): FinanceSummary {
-  const totalExpenses = expenses.reduce((acc, curr) => acc + (Number(curr.monto) || 0), 0);
-  const totalPayouts = payouts.reduce((acc, curr) => acc + (Number(curr.monto) || 0), 0);
-  const netProfit = totalPayouts - totalExpenses;
-  const roiPercentage =
-    totalExpenses > 0 ? ((totalPayouts - totalExpenses) / totalExpenses) * 100 : totalPayouts > 0 ? 100 : 0;
-  const recoveryRatio = totalExpenses > 0 ? totalPayouts / totalExpenses : totalPayouts > 0 ? 999 : 0;
-
-  // Desglose por Empresa
-  const byFirm: FinanceSummary["byFirm"] = {};
-
-  const allFirms = Array.from(
-    new Set([...expenses.map((e) => e.empresa || "Sin Empresa"), ...payouts.map((p) => p.empresa || "Sin Empresa")])
-  );
-
-  allFirms.forEach((firm) => {
-    const firmExpenses = expenses
-      .filter((e) => (e.empresa || "Sin Empresa") === firm)
-      .reduce((sum, e) => sum + (Number(e.monto) || 0), 0);
-    const firmExpensesCount = expenses.filter((e) => (e.empresa || "Sin Empresa") === firm).length;
-
-    const firmPayouts = payouts
-      .filter((p) => (p.empresa || "Sin Empresa") === firm)
-      .reduce((sum, p) => sum + (Number(p.monto) || 0), 0);
-    const firmPayoutsCount = payouts.filter((p) => (p.empresa || "Sin Empresa") === firm).length;
-
-    const firmNet = firmPayouts - firmExpenses;
-    const firmRoi =
-      firmExpenses > 0 ? ((firmPayouts - firmExpenses) / firmExpenses) * 100 : firmPayouts > 0 ? 100 : 0;
-
-    byFirm[firm] = {
-      empresa: firm,
-      expenses: firmExpenses,
-      payouts: firmPayouts,
-      netProfit: firmNet,
-      roi: firmRoi,
-      expensesCount: firmExpensesCount,
-      payoutsCount: firmPayoutsCount,
-    };
-  });
-
-  // Desglose por Categoría de Gasto
-  const categories: ExpenseCategory[] = [
-    "evaluacion",
-    "reset",
-    "activacion_pa",
-    "suscripcion",
-    "plataforma",
-    "otro",
-  ];
-
-  const byCategory: FinanceSummary["byCategory"] = {} as any;
-
-  categories.forEach((cat) => {
-    const matching = expenses.filter((e) => e.tipo === cat);
-    const total = matching.reduce((sum, e) => sum + (Number(e.monto) || 0), 0);
-    byCategory[cat] = {
-      categoria: cat,
-      label: CATEGORY_LABELS[cat] || cat,
-      total,
+export function calculateByCategory(expenses: ExpenseRecord[]): CategoryTotal[] {
+  return (Object.keys(CATEGORY_LABELS) as ExpenseCategory[]).map((categoria) => {
+    const matching = expenses.filter((e) => e.tipo === categoria);
+    return {
+      categoria,
+      label: CATEGORY_LABELS[categoria],
+      total: matching.reduce((t, e) => t + (Number(e.monto) || 0), 0),
       count: matching.length,
     };
   });
-
-  return {
-    totalExpenses,
-    totalPayouts,
-    netProfit,
-    roiPercentage,
-    recoveryRatio,
-    byFirm,
-    byCategory,
-  };
 }

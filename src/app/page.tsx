@@ -653,7 +653,7 @@ export default function Home() {
                 },
                 {
                   id: "expenses",
-                  label: "Gastos",
+                  label: "Fondeo",
                   Icon: Receipt,
                   color: "text-amber-500",
                 },
@@ -932,7 +932,7 @@ export default function Home() {
                       guardian: "Plan y cuentas",
                       table: `Diario (${parsedTrades.length})`,
                       review: "Estadísticas",
-                      expenses: "Gastos",
+                      expenses: "Fondeo",
                     }[tab]
                   }
                 </button>
