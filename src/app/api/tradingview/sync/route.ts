@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { createClient as createServerClient } from "@/lib/supabase/server";
 import { createClient as createSupabaseClient } from "@supabase/supabase-js";
 import { extractTradingViewDesktopData } from "@/lib/tradingview/desktop-reader";
-import { pairExecutions, getPointValue, type RawExecution } from "@/lib/execution-pairing";
+import { pairExecutions, computeInitialRisk, getPointValue, type RawExecution, type EntryStop } from "@/lib/execution-pairing";
 import {
   getDefaultDrawdownMax,
   inferAccountSize,
@@ -252,6 +252,18 @@ export async function POST(req: Request) {
           );
         }
         totalGuardadas += rows.length;
+
+        // Stop inicial y riesgo real: solo se escriben una vez, nunca se pisa lo ya guardado
+        const riesgos = computeInitialRisk(trades, Array.isArray(accData.entries) ? (accData.entries as EntryStop[]) : []);
+        for (const [id, r] of riesgos) {
+          const { error: rErr } = await supabase
+            .from("trades")
+            .update({ sl: r.sl, riesgo_usd: r.riesgoUsd })
+            .eq("id", id)
+            .eq("user_id", user.id)
+            .is("riesgo_usd", null);
+          if (rErr) console.error(`[Riesgo inicial ${id}]:`, rErr);
+        }
       }
 
       cuentasProcesadas.push(

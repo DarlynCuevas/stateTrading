@@ -13,11 +13,16 @@
  *    cierres parciales y giros incluidos). Las posiciones aún abiertas se guardan al cerrarse.
  *
  * El broker solo ofrece las ejecuciones de la sesión en curso (00:00–23:00 de Madrid), así que el
- * sincronizador debe estar abierto mientras operas. Repite la sincronización cada hora.
+ * sincronizador debe estar abierto mientras operas.
+ *
+ * Disparos: se queda escuchando los avisos internos de TradingView (orden ejecutada, movida o cancelada).
+ * Cuando una entrada se ejecuta apunta su stop INICIAL en .disparos.json y, unos segundos después,
+ * sincroniza. Una limitada cancelada no cuenta. Cada hora hace además una sincronización de respaldo.
  *
  * Opciones:
  *   --once      sincroniza una vez y sale
  *   --dry-run   lee TradingView y muestra lo que enviaría, sin subir nada
+ *   --probar    se queda escuchando y muestra los disparos que detecta, sin subir nada
  *   --local     permite usar una URL localhost guardada en la configuración (desarrollo)
  */
 
@@ -30,6 +35,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const CONFIG_FILE = path.join(__dirname, ".sync-config.json");
 
+const SHOTS_FILE = path.join(__dirname, ".disparos.json");
+
 const SUPABASE_URL = "https://uvhtbmnrxvjgklbqsdwv.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_2ekGy6sfz9zwO4MqtQMAWg_50cQravb";
 const DEFAULT_APP_URL = "https://state-trading-lake.vercel.app";
@@ -38,6 +45,7 @@ const DEFAULT_INTERVAL_MINUTES = 60;
 const ARGS = new Set(process.argv.slice(2));
 const ONCE = ARGS.has("--once");
 const DRY_RUN = ARGS.has("--dry-run");
+const TEST_MODE = ARGS.has("--probar");
 const ALLOW_LOCAL = ARGS.has("--local");
 
 function askQuestion(query) {
@@ -125,7 +133,7 @@ const EXTRACTOR_SCRIPT = `(async function () {
     const out = [];
 
     for (const acc of accounts) {
-      const entry = { accountId: acc.name, brokerAccountId: acc.id, balance: 0, executions: [], instruments: [] };
+      const entry = { accountId: acc.name, brokerAccountId: acc.id, balance: 0, executions: [], instruments: [], orders: [], positions: [], active: acc.id === current };
 
       try {
         const st = await get(env.accountStateRequestMetainfo(acc.id));
@@ -134,16 +142,43 @@ const EXTRACTOR_SCRIPT = `(async function () {
 
       // Instrumentos con actividad hoy: órdenes ejecutadas y posiciones abiertas
       const instruments = new Set();
+      const orders = new Map();
+      const addOrder = (o) => {
+        if (!o || o.id == null) return;
+        orders.set(String(o.id), {
+          id: String(o.id),
+          symbol: String(o.instrument || ""),
+          side: String(o.side).toLowerCase() === "buy" || String(o.side) === "1" ? "buy" : "sell",
+          type: String(o.type || "").toLowerCase(),
+          status: String(o.status || "").toLowerCase(),
+          qty: Math.abs(Number(o.qty)) || 0,
+          filledQty: Math.abs(Number(o.filledQty)) || 0,
+          avgPrice: Number(o.avgPrice) || 0,
+          stopPrice: Number(o.stopPrice) || 0,
+          parentId: o.parentId != null ? String(o.parentId) : null,
+          parentType: o.parentType ? String(o.parentType).toLowerCase() : null,
+          modified: (Number(o.lastModified) || 0) * (Number(o.lastModified) < 1e12 ? 1000 : 1),
+        });
+      };
       try {
         const hist = await get(env.ordersHistoryRequestMetainfo(acc.id));
         for (const o of hist || []) {
+          addOrder(o);
           if (o && o.instrument && ((Number(o.filledQty) || 0) > 0 || String(o.status).toLowerCase() === "filled")) instruments.add(o.instrument);
         }
       } catch (e) { warnings.push(acc.name + " · historial de órdenes: " + e.message); }
       try {
         const pos = await get(env.positionsRequestMetainfo(acc.id));
-        for (const p of pos || []) if (p && p.instrument) instruments.add(p.instrument);
+        for (const p of pos || []) if (p && p.instrument) {
+          instruments.add(p.instrument);
+          entry.positions.push({ symbol: String(p.instrument), side: String(p.side).toLowerCase() === "buy" || String(p.side) === "1" ? "buy" : "sell" });
+        }
       } catch (e) { /* no todas las cuentas exponen posiciones */ }
+      // Órdenes vivas (aquí están los stops). Van después del historial: su estado es el más reciente
+      try {
+        for (const o of (await get(env.ordersRequestMetainfo(acc.id))) || []) addOrder(o);
+      } catch (e) { warnings.push(acc.name + " · órdenes abiertas: " + e.message); }
+      entry.orders = Array.from(orders.values());
 
       const raw = [];
       try { raw.push(...((await get(env.executionsRequestMetainfo(acc.id, {}))) || [])); }
@@ -193,7 +228,8 @@ function notReady(message) {
   return err;
 }
 
-async function extractTradingViewData(port = 9222) {
+/** Gráficos abiertos en TradingView Desktop (puede haber varios; el broker solo está conectado en alguno). */
+async function listChartTargets(port = 9222) {
   let listRes;
   try {
     listRes = await fetch(`http://127.0.0.1:${port}/json/list`);
@@ -203,28 +239,28 @@ async function extractTradingViewData(port = 9222) {
         `Ábrelo con el acceso de sincronización (Abrir-TradingView).`
     );
   }
+  const targets = (await listRes.json()).filter((t) => t.type === "page" && t.webSocketDebuggerUrl);
+  const charts = targets.filter((t) => /tradingview\.com\/chart/i.test(t.url));
+  const out = charts.length ? charts : targets.filter((t) => /tradingview\.com/i.test(t.url));
+  if (out.length === 0) throw notReady("No hay ningún gráfico abierto en TradingView Desktop.");
+  return out;
+}
 
-  const targets = await listRes.json();
-  const chartTarget =
-    targets.find((t) => t.type === "page" && /tradingview\.com\/chart/i.test(t.url)) ||
-    targets.find((t) => t.type === "page" && /tradingview/i.test(t.url));
-  if (!chartTarget || !chartTarget.webSocketDebuggerUrl) {
-    throw notReady("No hay ningún gráfico abierto en TradingView Desktop.");
-  }
-
+/** Ejecuta un script en una pestaña y devuelve su valor. */
+function evaluateIn(target, expression, timeoutMs) {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(chartTarget.webSocketDebuggerUrl);
+    const ws = new WebSocket(target.webSocketDebuggerUrl);
     const timer = setTimeout(() => {
       try { ws.close(); } catch {}
       reject(new Error("Tiempo de espera agotado al leer TradingView Desktop"));
-    }, 60000);
+    }, timeoutMs);
 
     ws.onopen = () => {
       ws.send(
         JSON.stringify({
           id: 1,
           method: "Runtime.evaluate",
-          params: { expression: EXTRACTOR_SCRIPT, awaitPromise: true, returnByValue: true },
+          params: { expression, awaitPromise: true, returnByValue: true },
         })
       );
     };
@@ -234,15 +270,242 @@ async function extractTradingViewData(port = 9222) {
       if (data.id !== 1) return;
       clearTimeout(timer);
       ws.close();
-      const res = data.result?.result?.value;
-      if (!res) return reject(new Error("Respuesta vacía de TradingView"));
-      if (res.error) return reject(res.notReady ? notReady(res.error) : new Error(res.error));
-      resolve(res);
+      resolve(data.result?.result?.value);
     };
     ws.onerror = (err) => {
       clearTimeout(timer);
       reject(new Error("Error en la conexión con TradingView: " + (err.message || "desconocido")));
     };
+  });
+}
+
+// ¿Esta pestaña tiene el broker conectado? Devuelve el número de cuentas (0 = no)
+const BROKER_CHECK = `(() => { try {
+  const b = window.TradingViewApi._tradingService.trading()._activeBroker;
+  const c = b && b._brokerConnection;
+  if (!c || typeof c._restFetch !== "function") return 0;
+  return (c._accounts || []).length || (b.currentAccount && b.currentAccount() ? 1 : 0);
+} catch (e) { return 0; } })()`;
+
+/** Pestaña del gráfico que tiene el broker conectado. */
+async function findBrokerTarget() {
+  const charts = await listChartTargets();
+  for (const t of charts) {
+    const n = await evaluateIn(t, BROKER_CHECK, 8000).catch(() => 0);
+    if (n > 0) return t;
+  }
+  throw notReady(
+    charts.length > 1
+      ? `Hay ${charts.length} gráficos abiertos y ninguno tiene el broker conectado.`
+      : "No hay ningún broker conectado en TradingView"
+  );
+}
+
+async function extractTradingViewData() {
+  const res = await evaluateIn(await findBrokerTarget(), EXTRACTOR_SCRIPT, 60000);
+  if (!res) throw new Error("Respuesta vacía de TradingView");
+  if (res.error) throw res.notReady ? notReady(res.error) : new Error(res.error);
+  return res;
+}
+
+// ─── Disparos: stop inicial de cada entrada ─────────────────────────────────
+
+const MARGEN_MS = 5000; // un stop tocado hasta 5 s después de la entrada sigue siendo el inicial
+const DIAS_GUARDADOS = 4;
+
+function loadShots() {
+  try {
+    const d = JSON.parse(fs.readFileSync(SHOTS_FILE, "utf-8"));
+    return { pendientes: d.pendientes || {}, entradas: d.entradas || {} };
+  } catch {
+    return { pendientes: {}, entradas: {} };
+  }
+}
+
+/**
+ * Actualiza el registro de disparos con las órdenes leídas y devuelve lo nuevo.
+ *  - Entrada sin ejecutar: se recuerda su stop (puede cambiar). Si se cancela, se olvida.
+ *  - Entrada ejecutada: se guarda su stop y ya no se toca, aunque luego se mueva.
+ *  - Si no se sabe si el stop ya se había movido (el sincronizador no estaba escuchando), no se guarda.
+ * @param escuchandoDesde  instante (ms) desde el que se reciben los avisos, o null
+ */
+export function trackShots(shots, accounts, escuchandoDesde, now = Date.now()) {
+  const nuevos = [];
+  for (const acc of accounts) {
+    const orders = acc.orders || [];
+    const stops = orders.filter((o) => (o.type === "stop" || o.type === "stoplimit") && o.stopPrice > 0);
+    const vivo = (o) => o.status !== "cancelled" && o.status !== "rejected" && o.status !== "filled";
+
+    const entradas = findEntries(orders);
+
+    for (const o of orders) {
+      if (o.parentId) continue; // stop u objetivo de otra orden
+      const key = `${acc.accountId}:${o.id}`;
+      const contrario = (s) => s.symbol === o.symbol && s.side !== o.side;
+      const propio = stops.find((s) => s.parentId === o.id && contrario(s));
+
+      if (o.status !== "filled") {
+        // Una ejecución parcial cancelada también es un disparo: conserva el stop pendiente
+        if (vivo(o)) {
+          if (propio) shots.pendientes[key] = { stop: propio.stopPrice, visto: now };
+        } else if (!(o.filledQty > 0)) {
+          delete shots.pendientes[key];
+        }
+        if (!(o.filledQty > 0) || vivo(o)) continue;
+      }
+
+      const e = shots.entradas[key];
+      if (e && e.stop) continue; // stop inicial ya guardado
+
+      const abierta =
+        entradas.get(o.id) === true && (acc.positions || []).some((p) => p.symbol === o.symbol && p.side === o.side);
+      const pendiente = shots.pendientes[key];
+      // Sin stop propio, vale el que protege la posición abierta (puesto a mano o compartido)
+      const stop = propio || (abierta ? stops.find((s) => vivo(s) && contrario(s)) : undefined);
+      if (!propio && !pendiente && !entradas.has(o.id)) continue; // orden de cierre
+
+      const hora = e ? e.hora : o.modified || now;
+      const fiable =
+        stop && (stop.modified <= hora + MARGEN_MS || (acc.active && escuchandoDesde && escuchandoDesde <= hora));
+      let precio = pendiente ? pendiente.stop : fiable ? stop.stopPrice : null;
+      // Un stop en beneficio o en la entrada no es el inicial
+      if (precio && (o.side === "buy" ? precio >= o.avgPrice : precio <= o.avgPrice)) precio = null;
+
+      shots.entradas[key] = {
+        cuenta: acc.accountId, orden: o.id, symbol: o.symbol, side: o.side,
+        qty: o.filledQty || o.qty, precio: o.avgPrice, hora, stop: precio,
+      };
+      delete shots.pendientes[key];
+      if (!e || precio) nuevos.push(shots.entradas[key]);
+    }
+  }
+  const limite = now - DIAS_GUARDADOS * 86400000;
+  for (const [k, e] of Object.entries(shots.entradas)) if (e.hora < limite) delete shots.entradas[k];
+  for (const [k, p] of Object.entries(shots.pendientes)) if (p.visto < limite) delete shots.pendientes[k];
+  return nuevos;
+}
+
+/**
+ * Recorre las órdenes ejecutadas y dice cuáles abren o amplían posición (id → ¿sigue abierta?).
+ * Las que solo cierran no aparecen.
+ */
+function findEntries(orders) {
+  const porSimbolo = new Map();
+  for (const o of orders) {
+    if (!(o.filledQty > 0 || o.status === "filled")) continue;
+    if (!porSimbolo.has(o.symbol)) porSimbolo.set(o.symbol, []);
+    porSimbolo.get(o.symbol).push(o);
+  }
+  const out = new Map();
+  for (const lista of porSimbolo.values()) {
+    lista.sort((a, b) => a.modified - b.modified || a.id.localeCompare(b.id, undefined, { numeric: true }));
+    let neto = 0;
+    let tramo = [];
+    for (const o of lista) {
+      const q = (o.side === "buy" ? 1 : -1) * (o.filledQty || o.qty);
+      const antes = neto;
+      neto += q;
+      if (antes !== 0 && Math.sign(neto) !== Math.sign(antes)) {
+        tramo.forEach((id) => out.set(id, false)); // la posición anterior se cerró
+        tramo = [];
+      }
+      if (neto !== 0 && Math.sign(neto) === Math.sign(q)) {
+        tramo.push(o.id);
+        out.set(o.id, true);
+      }
+    }
+  }
+  return out;
+}
+
+const shots = loadShots();
+let listeningSince = null;
+
+/** Lee TradingView y pone al día el registro de disparos. */
+async function readAndTrack() {
+  const tvData = await extractTradingViewData();
+  const nuevos = trackShots(shots, tvData.accounts || [], listeningSince);
+  if (!DRY_RUN) fs.writeFileSync(SHOTS_FILE, JSON.stringify(shots, null, 2), "utf-8");
+  for (const e of nuevos) {
+    const dist = e.stop ? Math.abs(e.precio - e.stop) : null;
+    console.log(
+      `[${new Date().toLocaleTimeString("es-ES")}] 🎯 ${e.side === "buy" ? "COMPRA" : "VENTA"} ${e.symbol} ×${e.qty} a ${e.precio} · ${e.cuenta} · ` +
+        (dist ? `stop inicial ${e.stop} (${Number(dist.toFixed(4))} puntos)` : "sin stop inicial conocido")
+    );
+  }
+  // A la web van solo las entradas con stop conocido, no las órdenes
+  for (const a of tvData.accounts || []) {
+    a.entries = Object.values(shots.entradas)
+      .filter((e) => e.cuenta === a.accountId && e.stop)
+      .map((e) => ({ symbol: e.symbol, side: e.side, qty: e.qty, price: e.precio, time: e.hora, stop: e.stop }));
+    delete a.orders;
+    delete a.positions;
+    delete a.active;
+  }
+  return tvData;
+}
+
+// Se suscribe a los avisos del broker dentro de TradingView. Solo escucha: no toca ninguna orden.
+const LISTENER_SCRIPT = `(() => { try {
+  const b = window.TradingViewApi._tradingService.trading()._activeBroker;
+  if (!b || !b._brokerConnection) return "sin-broker";
+  const prev = window.__stateTradingListener;
+  if (prev && prev.broker === b) return "ok";
+  const names = ["orderUpdate", "executionUpdate", "ordersFullUpdate", "currentAccountUpdate"];
+  if (prev) for (const n of names) { try { prev.broker[n].unsubscribe(prev, prev.fn); } catch (e) {} }
+  const l = { broker: b, fn: () => { try { window.stateTradingEvent("orden"); } catch (e) {} } };
+  if (!b.orderUpdate || typeof b.orderUpdate.subscribe !== "function") return "sin-avisos";
+  for (const n of names) if (b[n] && typeof b[n].subscribe === "function") b[n].subscribe(l, l.fn);
+  window.__stateTradingListener = l;
+  return "nuevo";
+} catch (e) { return "error: " + e.message; } })()`;
+
+/**
+ * Escucha los avisos de la pestaña del broker y llama a onEvent. Resuelve cuando se pierde la
+ * conexión (pestaña cerrada o recargada, broker desconectado) para volver a conectar.
+ */
+async function listenOnce(onEvent) {
+  const target = await findBrokerTarget();
+  await new Promise((resolve, reject) => {
+    const ws = new WebSocket(target.webSocketDebuggerUrl);
+    let id = 0;
+    let sinRespuesta = 0;
+    const send = (method, params = {}) => ws.send(JSON.stringify({ id: ++id, method, params }));
+    const install = () => send("Runtime.evaluate", { expression: LISTENER_SCRIPT, returnByValue: true });
+    // Comprobación local de que la suscripción sigue viva. No consulta al broker ni sincroniza.
+    const check = setInterval(() => {
+      if (++sinRespuesta > 2) return end();
+      try { install(); } catch { end(); }
+    }, 60000);
+    const end = (err) => {
+      clearInterval(check);
+      listeningSince = null;
+      try { ws.close(); } catch {}
+      if (err) reject(err); else resolve();
+    };
+    ws.onopen = () => {
+      send("Runtime.enable");
+      send("Runtime.addBinding", { name: "stateTradingEvent" });
+      install();
+    };
+    ws.onmessage = (event) => {
+      let d;
+      try { d = JSON.parse(event.data); } catch { return; }
+      if (d.method === "Runtime.bindingCalled" && d.params?.name === "stateTradingEvent") return onEvent();
+      const v = d.result?.result?.value;
+      if (typeof v !== "string") return;
+      sinRespuesta = 0;
+      if (v === "ok" || v === "nuevo") {
+        if (v === "nuevo" || !listeningSince) {
+          listeningSince = Date.now();
+          onEvent();
+        }
+      } else {
+        end(v === "sin-broker" ? undefined : new Error(`TradingView no permite escuchar los disparos (${v})`));
+      }
+    };
+    ws.onclose = () => end();
+    ws.onerror = () => end();
   });
 }
 
@@ -271,8 +534,73 @@ function printAccounts(tvData) {
   for (const w of tvData.warnings || []) console.log(`  ⚠ ${w}`);
 }
 
+/** Huella de las ejecuciones: si no cambia, no hay nada nuevo que subir. */
+const fillsKey = (tvData) =>
+  (tvData.accounts || []).map((a) => `${a.accountId}:${a.executions.map((e) => e.id).sort().join(",")}`).join("|");
+let lastFills = null;
+
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const hora = () => new Date().toLocaleTimeString("es-ES");
+
+/**
+ * Escucha sin parar. Con cada aviso lee el stop enseguida; si además hay ejecuciones nuevas,
+ * sincroniza 15 s después (el broker tarda en actualizar el saldo y un saldo viejo movería mal el drawdown).
+ */
+async function listenForever(config) {
+  let leyendo = false;
+  let otraVez = false;
+  let subida = null; // la lectura del stop no espera a la subida
+  const programarSubida = () => {
+    clearTimeout(subida);
+    subida = setTimeout(async () => {
+      try {
+        const result = await syncOnce(config, false);
+        console.log(`[${hora()}] ✓ ${result?.message || "Al día"}`);
+      } catch (e) {
+        console.log(`[${hora()}] ⚠ ${e.message.split("\n")[0]}`);
+      }
+    }, 15000);
+  };
+  const onEvent = async () => {
+    if (leyendo) { otraVez = true; return; }
+    leyendo = true;
+    do {
+      otraVez = false;
+      await wait(1500); // los avisos llegan en ráfaga
+      try {
+        const tvData = await readAndTrack();
+        const key = fillsKey(tvData);
+        if (key !== lastFills) {
+          if (TEST_MODE) {
+            if (lastFills !== null) console.log(`[${hora()}] (prueba) Ejecución nueva: aquí se sincronizaría.`);
+            lastFills = key;
+          } else {
+            programarSubida();
+          }
+        }
+      } catch (e) {
+        console.log(`[${hora()}] ⚠ ${e.message.split("\n")[0]}`);
+      }
+    } while (otraVez);
+    leyendo = false;
+  };
+
+  let avisado = "";
+  while (true) {
+    let msg = "Se perdió la conexión con el broker; reconectando...";
+    try {
+      await listenOnce(() => { avisado = ""; onEvent(); });
+    } catch (e) {
+      msg = e.message.split("\n")[0];
+    }
+    if (msg !== avisado) console.log(`[${hora()}] ⚠ ${msg}`);
+    avisado = msg;
+    await wait(15000);
+  }
+}
+
 async function syncOnce(config, verbose) {
-  const tvData = await extractTradingViewData();
+  const tvData = await readAndTrack();
   // Recién abierto, TradingView tarda en conectar el broker y no da ninguna cuenta.
   // Antes se subía igual y salía "Sincronización correcta: 0 operaciones en 0 cuentas".
   if (!tvData.accounts || tvData.accounts.length === 0) {
@@ -294,10 +622,16 @@ async function syncOnce(config, verbose) {
   }
   // Se inicia sesión en cada ciclo: el token de Supabase caduca a la hora
   const token = await authenticate(config.email, config.password);
-  return uploadToStateTrading(config.appUrl, token, tvData);
+  const result = await uploadToStateTrading(config.appUrl, token, tvData);
+  lastFills = fillsKey(tvData);
+  return result;
 }
 
 async function main() {
+  if (TEST_MODE) {
+    console.log("Modo prueba: escuchando tus disparos. No se sube nada. Ctrl+C para salir.\n");
+    return listenForever(null);
+  }
   const config = await loadOrPromptConfig();
   const intervalMin = Number(config.intervalMinutes) > 0 ? Number(config.intervalMinutes) : DEFAULT_INTERVAL_MINUTES;
 
@@ -341,10 +675,13 @@ async function main() {
   if (ONCE || DRY_RUN) return;
 
   console.log("\n========================================================");
-  console.log(` 💡 Sincronización automática cada ${intervalMin} minutos.`);
+  console.log(" 🎯 Escuchando tus disparos: se guardan solos al ejecutarse.");
+  console.log(` 💡 Sincronización de respaldo cada ${intervalMin} minutos.`);
   console.log("    Déjala abierta mientras operas (puedes minimizarla).");
   console.log("    El broker solo da las operaciones de la sesión en curso.");
   console.log("========================================================\n");
+
+  listenForever(config);
 
   while (true) {
     await new Promise((r) => setTimeout(r, (retrySoon ? 1 : intervalMin) * 60 * 1000));
@@ -360,4 +697,5 @@ async function main() {
   }
 }
 
-main();
+// Se puede importar en las pruebas sin arrancar el agente
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(__filename)) main();

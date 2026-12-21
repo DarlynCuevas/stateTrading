@@ -41,6 +41,8 @@ const usd = (n: number, sign = false) =>
   (sign && n > 0 ? "+" : "") +
   n.toLocaleString("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2 });
 const rFmt = (n: number) => `${n > 0 ? "+" : ""}${n.toFixed(1).replace(".", ",")} R`;
+/** 6.5 → "6,5"; 6 → "6" */
+const balasFmt = (n: number) => String(n).replace(".", ",");
 const pnlColor = (n: number) =>
   n > 0 ? "text-emerald-500" : n < 0 ? "text-rose-500" : "text-slate-500 dark:text-slate-400";
 
@@ -63,7 +65,14 @@ function PlanProgressCard({
   // Bloque que se ve en la barra: el que está en curso, o el último cerrado si aún no ha empezado el siguiente
   const bloqueVisible = p.enBloque === 0 && p.total > 0 ? p.bloqueActual - 1 : p.bloqueActual;
   const opsBloque = p.operaciones.filter((o) => o.bloque === bloqueVisible);
-  const segmentos = Array.from({ length: p.muestra }, (_, i) => opsBloque[i]);
+  const balasBloque = opsBloque.reduce((s, o) => s + o.balas, 0);
+  // Cada disparo ocupa lo que gasta (un medio, media casilla); el resto son balas por gastar
+  const segmentos: { op?: (typeof opsBloque)[number]; balas: number }[] = opsBloque.map((op) => ({ op, balas: op.balas }));
+  for (let libre = p.muestra - balasBloque; libre > 1e-9; ) {
+    const b = libre % 1 || 1;
+    segmentos.push({ balas: b });
+    libre -= b;
+  }
 
   return (
     <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 shadow-sm space-y-4">
@@ -88,7 +97,7 @@ function PlanProgressCard({
               {attempt && attempt.resultado !== "en_curso" && <ResultBadge resultado={attempt.resultado} manual={attempt.manual} />}
             </div>
             <div className="text-[11px] text-slate-500 dark:text-slate-400">
-              1 R = {usd(plan.riesgoPorOperacion)} (margen +{usd(plan.toleranciaUsd)}) · bloques de {plan.muestraOperaciones} operaciones
+              1 R = {usd(plan.riesgoPorOperacion)} (margen +{usd(plan.toleranciaUsd)}) · bloques de {plan.muestraOperaciones} balas
               {plan.setup ? ` · ${plan.setup}` : ""}
             </div>
           </div>
@@ -101,22 +110,23 @@ function PlanProgressCard({
             {p.total}
           </div>
           <div className="text-[10px] text-slate-400 font-mono">
-            bloque {bloqueVisible} · {opsBloque.length} de {p.muestra}
+            bloque {bloqueVisible} · {balasFmt(balasBloque)} de {p.muestra} balas
           </div>
         </div>
       </div>
 
-      {/* Barra del bloque visible: un segmento por operación */}
+      {/* Barra del bloque visible: un segmento por disparo */}
       <div className="flex gap-1">
-        {segmentos.map((op, i) => (
+        {segmentos.map(({ op, balas }, i) => (
           <div
             key={i}
+            style={{ flexGrow: balas, flexBasis: 0 }}
             title={
               op
-                ? `#${op.numero} ${op.dia} ${op.symbol} · ${usd(op.netPnl, true)} · ${rFmt(op.r)}${op.fueraDePlan ? " · FUERA DE PLAN" : ""}`
-                : `Operación ${(bloqueVisible - 1) * p.muestra + i + 1} pendiente`
+                ? `${op.balas === 0.5 ? "Medio disparo" : "Disparo"} #${op.numero} ${op.dia} ${op.symbol} · ${usd(op.netPnl, true)} · ${rFmt(op.r)}${op.fueraDePlan ? " · FUERA DE PLAN" : ""}`
+                : "Bala por gastar"
             }
-            className={`h-2.5 flex-1 rounded-full ${
+            className={`h-2.5 rounded-full ${
               !op
                 ? "bg-slate-200 dark:bg-slate-800"
                 : op.netPnl > 0
@@ -133,8 +143,8 @@ function PlanProgressCard({
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
         <Stat label={`Bloque ${bloqueVisible}`}>
           <span className="text-slate-900 dark:text-slate-100">
-            {opsBloque.length}
-            <span className="text-sm text-slate-400 font-medium"> de {p.muestra}</span>
+            {balasFmt(balasBloque)}
+            <span className="text-sm text-slate-400 font-medium"> de {p.muestra} balas</span>
           </span>
           <Sub>
             {p.total} disparo{p.total === 1 ? "" : "s"} en total
@@ -187,7 +197,7 @@ function PlanProgressCard({
         <Stat label="Fuera de plan">
           <span className={p.fueraDePlan > 0 ? "text-amber-500" : "text-emerald-500"}>{p.fueraDePlan}</span>
           <Sub>
-            stop &gt; {usd(p.limiteStop)} sin comisiones
+            riesgo &gt; {usd(p.limiteStop)} o pérdida mayor que el stop inicial
             {p.perdidaMedia > 0 ? ` · pérdida media ${usd(p.perdidaMedia)}` : ""}
             {p.diasConExceso > 0 ? ` · ${p.diasConExceso} días > ${plan.maxOpsDia} ops` : ""}
           </Sub>
@@ -276,7 +286,7 @@ function PlanProgressCard({
       {p.muestraCompleta && !compact && (
         <div className="space-y-1.5">
           <div className="text-[10px] uppercase tracking-wider font-semibold text-slate-500 dark:text-slate-400">
-            Bloques de {p.muestra} operaciones
+            Bloques de {p.muestra} balas
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-xs font-mono">
@@ -294,7 +304,7 @@ function PlanProgressCard({
                       Bloque {b.numero}
                     </td>
                     <td className="py-1.5 pr-2 text-slate-400 whitespace-nowrap">
-                      ops {b.desdeOp}–{b.completo ? b.hastaOp : b.desdeOp + b.operaciones - 1}
+                      disparos {b.desdeOp}–{b.hastaOp} · {balasFmt(b.balas)} balas
                       {!b.completo && " (en curso)"}
                     </td>
                     <td className="py-1.5 pr-2 text-slate-500 whitespace-nowrap">
@@ -320,6 +330,8 @@ function PlanProgressCard({
                 <th className="py-1.5 pr-2">Día</th>
                 <th className="py-1.5 pr-2">Símbolo</th>
                 <th className="py-1.5 pr-2">Lado</th>
+                <th className="py-1.5 pr-2 text-right">Bala</th>
+                <th className="py-1.5 pr-2 text-right">Riesgo</th>
                 <th className="py-1.5 pr-2 text-right">Neto</th>
                 <th className="py-1.5 pr-2 text-right">R</th>
                 <th className="py-1.5"></th>
@@ -335,6 +347,13 @@ function PlanProgressCard({
                   <td className="py-1.5 pr-2 text-slate-600 dark:text-slate-300">{op.dia}</td>
                   <td className="py-1.5 pr-2 text-slate-800 dark:text-slate-200">{op.symbol}</td>
                   <td className="py-1.5 pr-2 text-slate-600 dark:text-slate-300">{op.type}</td>
+                  <td className="py-1.5 pr-2 text-right text-slate-600 dark:text-slate-300">{op.balas === 0.5 ? "½" : balasFmt(op.balas)}</td>
+                  <td
+                    className="py-1.5 pr-2 text-right text-slate-500"
+                    title={op.riesgoUsd === null ? "Stop inicial no registrado: cuenta como disparo entero" : "Según el stop inicial"}
+                  >
+                    {op.riesgoUsd === null ? "—" : usd(op.riesgoUsd)}
+                  </td>
                   <td className={`py-1.5 pr-2 text-right font-semibold ${pnlColor(op.netPnl)}`}>{usd(op.netPnl, true)}</td>
                   <td className={`py-1.5 pr-2 text-right font-semibold ${pnlColor(op.r)}`}>{rFmt(op.r)}</td>
                   <td className="py-1.5 text-right">
@@ -463,7 +482,7 @@ function PlanEditor({
               onChange={(e) => set("toleranciaUsd", num(e.target.value) ?? 0)} />
           </div>
           <div className="space-y-1">
-            <label className={label}>Muestra (operaciones)</label>
+            <label className={label}>Muestra (balas)</label>
             <input className={input} inputMode="numeric" value={plan.muestraOperaciones}
               onChange={(e) => set("muestraOperaciones", Math.round(num(e.target.value) ?? 0))} />
           </div>

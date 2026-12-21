@@ -1,8 +1,8 @@
 "use client";
 
 import * as React from "react";
-import type { AttemptResult, PhaseStats, PlanAttempt, PlanStats, Projection, RangeStat } from "@/lib/plans";
-import { BarChart3, Clock, Flag, History, Info } from "lucide-react";
+import type { AttemptResult, PhaseStats, PlanAttempt, PlanStats, Projection, RangeStat, ShotSizeStat } from "@/lib/plans";
+import { BarChart3, Clock, Crosshair, Flag, History, Info } from "lucide-react";
 
 // ─── Formato ────────────────────────────────────────────────────────────────
 
@@ -61,6 +61,21 @@ function Section({ icon: Icon, title, children }: { icon: React.ElementType; tit
   );
 }
 
+function SizeTile({ label, s }: { label: string; s: ShotSizeStat }) {
+  return (
+    <Tile
+      label={label}
+      value={s.disparos ? `${rFmt(s.esperanzaR, 2)}` : "—"}
+      color={s.disparos ? pnlColor(s.esperanzaR) : undefined}
+      sub={
+        s.disparos
+          ? `de media · ${s.disparos} disparo${s.disparos === 1 ? "" : "s"} · acierto ${dec(s.winRate, 0)}% · ${usd(s.totalPnl, true)}`
+          : "aún sin datos"
+      }
+    />
+  );
+}
+
 function PhaseColumn({ titulo, s }: { titulo: string; s: PhaseStats }) {
   const fila = (k: string, v: React.ReactNode, sub?: string) => (
     <div className="flex items-baseline justify-between gap-2 py-1 border-t border-slate-100 dark:border-slate-800 first:border-t-0">
@@ -104,7 +119,7 @@ function projectionText(p: Projection | null, nombre: string) {
 
 export function PlanStatsPanel({ stats: s, attempts }: { stats: PlanStats; attempts: PlanAttempt[] }) {
   const historial = [...attempts].sort((a, b) => b.inicio.localeCompare(a.inicio));
-  const rentable = s.esperanzaR > 0;
+  const rentable = s.esperanzaUsd > 0; // en dólares: 1 R de un medio disparo vale menos que 1 R de uno entero
 
   return (
     <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 shadow-sm space-y-5">
@@ -152,6 +167,18 @@ export function PlanStatsPanel({ stats: s, attempts }: { stats: PlanStats; attem
         </div>
       </Section>
 
+      <Section icon={Crosshair} title="¿Me compensa anticiparme?">
+        <div className="grid grid-cols-2 gap-3">
+          <SizeTile label="Medios disparos (½ bala)" s={s.medios} />
+          <SizeTile label="Disparos enteros" s={s.enteros} />
+        </div>
+        {s.sinStop > 0 && (
+          <p className="text-[10px] text-slate-400">
+            {s.sinStop} disparo{s.sinStop === 1 ? "" : "s"} sin stop inicial registrado no entra{s.sinStop === 1 ? "" : "n"} en esta comparación.
+          </p>
+        )}
+      </Section>
+
       <Section icon={Clock} title="¿Cuánto tardo en pasar?">
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           <PhaseColumn titulo="Fase 1 · Evaluación" s={s.fase1} />
@@ -167,7 +194,7 @@ export function PlanStatsPanel({ stats: s, attempts }: { stats: PlanStats; attem
         {rentable && (s.proyeccion.fase1 || s.proyeccion.fase2) ? (
           <div className="text-xs text-slate-600 dark:text-slate-300 space-y-1">
             <p>
-              Con {rFmt(s.esperanzaR, 2)} por disparo y {dec(s.disparosPorDia)} disparos por día de sesión, de media necesitas:
+              Con {usd(s.esperanzaUsd, true)} por disparo y {dec(s.disparosPorDia)} disparos por día de sesión, de media necesitas:
             </p>
             <ul className="list-disc pl-5 space-y-0.5">
               {projectionText(s.proyeccion.fase1, "Fase 1, objetivo")}

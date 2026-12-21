@@ -246,3 +246,57 @@ export function pairExecutions(
   trades.sort((a, b) => a.openTime.localeCompare(b.openTime));
   return { trades, open };
 }
+
+/** Entrada con su stop inicial, tal como la vio el sincronizador al ejecutarse. */
+export interface EntryStop {
+  symbol: string;
+  side: "buy" | "sell";
+  qty: number;
+  price: number;
+  time: number; // epoch en milisegundos
+  stop: number;
+}
+
+// La hora de la orden y la de la ejecución pueden diferir en unos segundos
+const ENTRY_TIME_MARGIN_MS = 5000;
+
+/**
+ * Riesgo inicial de cada operación (USD) a partir del stop de sus entradas.
+ * Con entradas escalonadas suma todas; los contratos sin stop conocido usan la distancia media del resto.
+ */
+export function computeInitialRisk(
+  trades: PairedTrade[],
+  entries: EntryStop[]
+): Map<string, { sl: number; riesgoUsd: number }> {
+  const porOperacion = new Map<string, EntryStop[]>();
+  for (const e of entries) {
+    if (!e || !(e.qty > 0) || !(e.price > 0) || !(e.stop > 0) || !(e.time > 0)) continue;
+    const dir = e.side === "buy" ? 1 : -1;
+    if ((e.price - e.stop) * dir <= 0) continue; // un stop en beneficio no es el inicial
+    const trade = trades
+      .filter(
+        (t) =>
+          t.symbol === cleanSymbol(e.symbol) &&
+          t.type === (dir === 1 ? "COMPRA" : "VENTA") &&
+          e.time >= Date.parse(t.openTime) - ENTRY_TIME_MARGIN_MS &&
+          e.time <= Date.parse(t.closeTime) + ENTRY_TIME_MARGIN_MS
+      )
+      .sort((a, b) => b.openTime.localeCompare(a.openTime))[0];
+    if (!trade) continue;
+    porOperacion.set(trade.id, [...(porOperacion.get(trade.id) ?? []), e]);
+  }
+
+  const out = new Map<string, { sl: number; riesgoUsd: number }>();
+  for (const t of trades) {
+    const es = porOperacion.get(t.id);
+    if (!es) continue;
+    const qty = es.reduce((s, e) => s + e.qty, 0);
+    const distancia = es.reduce((s, e) => s + Math.abs(e.price - e.stop) * e.qty, 0) / qty;
+    const primera = [...es].sort((a, b) => a.time - b.time)[0];
+    out.set(t.id, {
+      sl: primera.stop,
+      riesgoUsd: round2(distancia * t.quantity * getPointValue(t.symbol)),
+    });
+  }
+  return out;
+}

@@ -162,17 +162,20 @@ export interface PlanTradeRow {
   perdidaBruta: number; // pérdida sin comisiones (lo que marca el stop); 0 si ganó
   r: number;
   fueraDePlan: boolean;
+  riesgoUsd: number | null; // riesgo real según el stop inicial; null si no se conoce
+  balas: number; // 0,5 = medio disparo, 1 = entero
   dentroMuestra: boolean;
-  bloque: number; // 1 = operaciones 1…muestra, 2 = la siguiente tanda…
+  bloque: number; // 1 = las primeras N balas, 2 = la siguiente tanda…
   cierre: string; // instante de cierre (o apertura) para ordenar entre cuentas
 }
 
-/** Resumen de un bloque de N operaciones (N = muestra del plan). */
+/** Resumen de un bloque de N balas (N = muestra del plan; dos medios disparos gastan una). */
 export interface PlanBlock {
   numero: number;
   desdeOp: number;
   hastaOp: number;
   operaciones: number;
+  balas: number; // gastadas en el bloque
   completo: boolean;
   ganadas: number;
   perdidas: number;
@@ -186,10 +189,9 @@ export interface PlanProgress {
   total: number;
   muestra: number; // tamaño de cada bloque
   muestraCompleta: boolean; // al menos un bloque completo
-  extra: number; // operaciones por encima del primer bloque
   bloques: PlanBlock[];
   bloqueActual: number; // bloque en el que cae la próxima operación
-  enBloque: number; // operaciones ya hechas del bloque actual (0…muestra-1)
+  enBloque: number; // balas ya gastadas del bloque actual (0 = sin empezar)
   ganadas: number;
   perdidas: number;
   breakeven: number;
@@ -240,6 +242,19 @@ export interface PlanProgress {
 
 const r2 = (n: number) => Math.round(n * 100) / 100;
 
+/**
+ * Balas que gasta un disparo según su riesgo inicial: hasta la mitad del riesgo del plan, media;
+ * hasta el riesgo del plan (+ margen), una; por encima, lo que corresponda en medias balas.
+ * Sin stop conocido cuenta como entero.
+ */
+export function shotBullets(riesgoUsd: number | null | undefined, plan: Pick<TradingPlan, "riesgoPorOperacion" | "toleranciaUsd">): number {
+  const total = plan.riesgoPorOperacion;
+  if (!riesgoUsd || !(total > 0)) return 1;
+  if (riesgoUsd <= total / 2 + 1e-9) return 0.5;
+  if (riesgoUsd <= total + plan.toleranciaUsd + 1e-9) return 1;
+  return Math.ceil((riesgoUsd / total) * 2 - 1e-9) / 2;
+}
+
 /** Valor en R de una operación: el R anotado, si no PnL neto ÷ riesgo de la operación o del plan. */
 export function operationR(op: Operation, riesgoPlan: number): number {
   if (typeof op.rMultiple === "number") return op.rMultiple;
@@ -260,11 +275,22 @@ export function computePlanProgress(
       String(a.closeTime || a.openTime).localeCompare(String(b.closeTime || b.openTime))
     );
 
+  // Un bloque se cierra al gastar N balas; el disparo siguiente empieza otro
+  const muestra = Math.max(1, plan.muestraOperaciones);
+  let bloque = 1;
+  let gastadas = 0;
   const filas: PlanTradeRow[] = planOps.map((op, i) => {
     const net = op.netPnl ?? op.pnl ?? 0;
     const bruto = typeof op.pnl === "number" ? op.pnl : net;
     const perdidaBruta = bruto < 0 ? r2(-bruto) : 0;
-    const riesgoOp = op.plan?.riesgoUsd || riesgo;
+    const riesgoReal = op.plan?.riesgoUsd || null;
+    const riesgoOp = riesgoReal ?? riesgo;
+    const balasOp = shotBullets(riesgoReal, plan);
+    if (gastadas >= muestra - 1e-9) {
+      bloque++;
+      gastadas = 0;
+    }
+    gastadas += balasOp;
     return {
       id: op.id,
       numero: i + 1,
@@ -274,14 +300,18 @@ export function computePlanProgress(
       netPnl: net,
       perdidaBruta,
       r: operationR(op, riesgo),
-      // Fuera de plan solo si el stop (sin comisiones) supera el riesgo + el margen del plan
-      fueraDePlan: perdidaBruta > riesgoOp + plan.toleranciaUsd + 1e-9,
-      dentroMuestra: i < plan.muestraOperaciones,
-      bloque: Math.floor(i / Math.max(1, plan.muestraOperaciones)) + 1,
+      // Fuera de plan: arriesgó más de una bala, o perdió más que su stop inicial (stop alejado). Con el margen del plan
+      fueraDePlan:
+        riesgoOp > riesgo + plan.toleranciaUsd + 1e-9 || perdidaBruta > riesgoOp + plan.toleranciaUsd + 1e-9,
+      riesgoUsd: riesgoReal,
+      balas: balasOp,
+      dentroMuestra: bloque === 1,
+      bloque,
       cierre: String(op.closeTime || op.openTime || ""),
     };
   });
   const bloques = summarizeBlocks(filas, plan.muestraOperaciones);
+  const ultimo = bloques[bloques.length - 1];
 
   const ganadoras = filas.filter((f) => f.netPnl > 0);
   const perdedoras = filas.filter((f) => f.netPnl < 0);
@@ -380,11 +410,10 @@ export function computePlanProgress(
     operaciones: filas,
     total: filas.length,
     muestra: plan.muestraOperaciones,
-    muestraCompleta: filas.length >= plan.muestraOperaciones,
-    extra: Math.max(0, filas.length - plan.muestraOperaciones),
+    muestraCompleta: !!bloques[0]?.completo,
     bloques,
-    bloqueActual: Math.floor(filas.length / Math.max(1, plan.muestraOperaciones)) + 1,
-    enBloque: filas.length % Math.max(1, plan.muestraOperaciones),
+    bloqueActual: !ultimo ? 1 : ultimo.completo ? ultimo.numero + 1 : ultimo.numero,
+    enBloque: !ultimo || ultimo.completo ? 0 : ultimo.balas,
     ganadas: ganadoras.length,
     perdidas: perdedoras.length,
     breakeven: filas.length - ganadoras.length - perdedoras.length,
@@ -459,19 +488,22 @@ export function findPhase2Offers(
 
 // ─── Bloques ────────────────────────────────────────────────────────────────
 
-/** Agrupa las operaciones en bloques de `muestra` (1–10, 11–20…). La cuenta no se para en el primero. */
+/** Resume los bloques ya asignados en `filas`. La cuenta no se para en el primero. */
 export function summarizeBlocks(filas: PlanTradeRow[], muestra: number): PlanBlock[] {
   const n = Math.max(1, muestra);
   const bloques: PlanBlock[] = [];
-  for (let i = 0; i < filas.length; i += n) {
-    const tramo = filas.slice(i, i + n);
+  for (let numero = 1; ; numero++) {
+    const tramo = filas.filter((f) => f.bloque === numero);
+    if (!tramo.length) break;
     const ganadas = tramo.filter((f) => f.netPnl > 0).length;
+    const balas = r2(tramo.reduce((s, f) => s + f.balas, 0));
     bloques.push({
-      numero: i / n + 1,
-      desdeOp: i + 1,
-      hastaOp: i + n,
+      numero,
+      desdeOp: tramo[0].numero,
+      hastaOp: tramo[tramo.length - 1].numero,
       operaciones: tramo.length,
-      completo: tramo.length === n,
+      balas,
+      completo: balas >= n - 1e-9,
       ganadas,
       perdidas: tramo.filter((f) => f.netPnl < 0).length,
       winRate: r2((ganadas / tramo.length) * 100),
@@ -635,7 +667,18 @@ export interface Projection {
   dias: number; // días de sesión al ritmo actual
 }
 
+/** Resultados de un tamaño de disparo. */
+export interface ShotSizeStat {
+  disparos: number;
+  winRate: number;
+  esperanzaR: number;
+  totalPnl: number;
+}
+
 export interface PlanStats {
+  medios: ShotSizeStat;
+  enteros: ShotSizeStat;
+  sinStop: number; // disparos sin stop inicial registrado (no entran en medios ni enteros)
   disparos: number;
   ganadas: number;
   perdidas: number;
@@ -702,6 +745,13 @@ export function computePlanStats(attempts: PlanAttempt[]): PlanStats {
   const disparosPorDia = diasOperados ? r2(filas.length / diasOperados) : 0;
   const esperanzaR = media(filas.map((f) => f.r));
 
+  const porTamano = (fs: PlanTradeRow[]): ShotSizeStat => ({
+    disparos: fs.length,
+    winRate: fs.length ? r2((fs.filter((f) => f.netPnl > 0).length / fs.length) * 100) : 0,
+    esperanzaR: media(fs.map((f) => f.r)),
+    totalPnl: r2(fs.reduce((s, f) => s + f.netPnl, 0)),
+  });
+
   // Proyección con el plan que más operaciones tiene (su riesgo y su objetivo)
   const porPlan = new Map<string, { plan: TradingPlan; n: number; account?: Account }>();
   attempts.forEach((a) => {
@@ -710,9 +760,12 @@ export function computePlanStats(attempts: PlanAttempt[]): PlanStats {
     porPlan.set(a.plan.id, e);
   });
   const ref = [...porPlan.values()].sort((x, y) => y.n - x.n)[0];
+  // El objetivo se mide en R del plan: se proyecta con dólares, porque 1 R de un medio disparo vale menos
+  const esperanzaUsd = media(filas.map((f) => f.netPnl));
   const proyectar = (r: number): Projection | null => {
-    if (!(r > 0) || !(esperanzaR > 0)) return null;
-    const disparos = Math.ceil(r / esperanzaR);
+    const porDisparo = ref ? esperanzaUsd / ref.plan.riesgoPorOperacion : 0;
+    if (!(r > 0) || !(porDisparo > 0)) return null;
+    const disparos = Math.ceil(r / porDisparo);
     return { r: r2(r), disparos, dias: disparosPorDia > 0 ? Math.ceil(disparos / disparosPorDia) : 0 };
   };
   let proyeccion: PlanStats["proyeccion"] = { fase1: null, fase2: null };
@@ -733,7 +786,10 @@ export function computePlanStats(attempts: PlanAttempt[]): PlanStats {
     breakeven: filas.length - ganadoras.length - perdedoras.length,
     winRate: filas.length ? r2((ganadoras.length / filas.length) * 100) : 0,
     esperanzaR,
-    esperanzaUsd: media(filas.map((f) => f.netPnl)),
+    esperanzaUsd,
+    medios: porTamano(filas.filter((f) => f.riesgoUsd !== null && f.balas === 0.5)),
+    enteros: porTamano(filas.filter((f) => f.riesgoUsd !== null && f.balas >= 1)),
+    sinStop: filas.filter((f) => f.riesgoUsd === null).length,
     rMedioGanadoras: media(ganadoras.map((f) => f.r)),
     rMedioPerdedoras: media(perdedoras.map((f) => f.r)),
     totalR: r2(filas.reduce((s, f) => s + f.r, 0)),
