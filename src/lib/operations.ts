@@ -30,6 +30,20 @@ export interface Account {
   fechaCompra?: string; // YYYY-MM-DD o ISO string de compra de la evaluación
   creadaEn?: string; // Primera vez que el sincronizador vio la cuenta (ISO)
   diasValidez?: number; // Días para pasar la prueba antes de renovación (defecto 30)
+  // ─── Simulador (Paper Trading) ───
+  userId?: string; // Dueño de la cuenta (para la tabla de competiciones del equipo)
+  tamano?: number; // Tamaño de examen fijado por el dueño (25k, 50k…)
+  competicionId?: string | null; // Id interno de la competición de TradingView
+  competicionNombre?: string | null;
+  firmaObjetivo?: string | null; // "Apex" | "Lucid" en exámenes simulados
+  examenInicio?: string | null; // YYYY-MM-DD
+  examenPlazoDias?: number | null;
+  actualizadaEn?: string; // Última sincronización (updated_at)
+}
+
+/** Cuenta simulada de Paper Trading: vive en el Simulador, fuera de las estadísticas reales. */
+export function isSimulatedAccount(a: Account): boolean {
+  return a.tipo === "simulada";
 }
 
 export interface OperationPlan {

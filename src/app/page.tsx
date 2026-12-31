@@ -18,10 +18,11 @@ import {
   generatePnlDistribution,
   generateHourlyPerformance,
 } from "@/lib/core-logic";
-import { Operation, Account, isAccountBurned } from "@/lib/operations";
+import { Operation, Account, isAccountBurned, isSimulatedAccount } from "@/lib/operations";
 import {
   getTeamMembers,
   loadUserDataFromSupabase,
+  loadTeamSimulatedAccounts,
   updateTradeJournalInSupabase,
   UserProfile,
 } from "@/lib/team-sync";
@@ -41,6 +42,7 @@ import {
   Flame,
   Eye,
   Receipt,
+  FlaskConical,
 } from "lucide-react";
 import { SyncDesktopModal } from "@/components/sync-desktop-modal";
 import { ChangePasswordModal } from "@/components/change-password-modal";
@@ -52,6 +54,7 @@ import { SweetSpotHeatmap } from "@/components/sweet-spot-heatmap";
 import { ExpensesManager } from "@/components/expenses-manager";
 import { NewsSection } from "@/components/news-section";
 import { TradingPlanPanel } from "@/components/trading-plan";
+import { SimulatorSection } from "@/components/simulator-section";
 import { TradingPlan, loadPlans, findPlanForAccount, operationInPlan } from "@/lib/plans";
 
 // ─── Convierte una Operation del JSON a ParsedTrade para los gráficos/stats ───
@@ -137,6 +140,7 @@ export default function Home() {
     try {
       const refreshed = await loadUserDataFromSupabase(targetUserId);
       setAuditData(refreshed);
+      setTeamSimulated(await loadTeamSimulatedAccounts());
       setSyncStatus("✓ Datos actualizados");
     } catch (err: any) {
       setSyncStatus(`Error: ${err.message}`);
@@ -236,6 +240,7 @@ export default function Home() {
   const [isLoadingData, setIsLoadingData] = React.useState(true);
 
   // ─── Planes de trading ────────────────────────────────────────────
+  const [teamSimulated, setTeamSimulated] = React.useState<Account[]>([]);
   const [plans, setPlans] = React.useState<TradingPlan[]>([]);
   const [plansTableMissing, setPlansTableMissing] = React.useState(false);
   const reloadPlans = React.useCallback(async (targetUserId?: string) => {
@@ -265,6 +270,7 @@ export default function Home() {
 
         if (!cancelled) {
           setAuditData(dbData);
+          setTeamSimulated(await loadTeamSimulatedAccounts());
         }
         if (!cancelled) await reloadPlans(targetUserId);
       } catch (err) {
@@ -284,32 +290,49 @@ export default function Home() {
   // ─── Cuenta seleccionada (por defecto "active" = solo cuentas vivas) ──
   const [selectedAccount, setSelectedAccount] = React.useState<string>("active");
 
+  // Las simuladas (Paper) viven solo en el Simulador: fuera de Inicio,
+  // Estadísticas, Plan y cuentas y Fondeo reales.
+  const realAccounts = React.useMemo(
+    () => auditData.accounts.filter((a) => !isSimulatedAccount(a)),
+    [auditData.accounts]
+  );
+  const simulatedAccounts = React.useMemo(
+    () => auditData.accounts.filter(isSimulatedAccount),
+    [auditData.accounts]
+  );
+  const realOperations = React.useMemo(() => {
+    const simIds = new Set(simulatedAccounts.map((a) => a.id));
+    return auditData.operations.filter(
+      (op) => op.real !== false && !(op.cuentaId && simIds.has(op.cuentaId))
+    );
+  }, [auditData.operations, simulatedAccounts]);
+
   const activeAccounts = React.useMemo(() => {
-    return auditData.accounts.filter((a) => !isAccountBurned(a));
-  }, [auditData.accounts]);
+    return realAccounts.filter((a) => !isAccountBurned(a));
+  }, [realAccounts]);
 
   const activeAccountIds = React.useMemo(() => {
     return activeAccounts.map((a) => a.id);
   }, [activeAccounts]);
 
   const inactiveAccounts = React.useMemo(() => {
-    return auditData.accounts.filter((a) => isAccountBurned(a));
-  }, [auditData.accounts]);
+    return realAccounts.filter((a) => isAccountBurned(a));
+  }, [realAccounts]);
 
   // Operaciones filtradas según la cuenta seleccionada
   const filteredOps: Operation[] = React.useMemo(() => {
     if (selectedAccount === "active") {
       // SOLO operaciones de cuentas vivas (no suma cuentas quemadas/canceladas)
-      return auditData.operations.filter(
+      return realOperations.filter(
         (op) => !op.cuentaId || activeAccountIds.includes(op.cuentaId)
       );
     }
     if (selectedAccount === "all") {
-      // Todas las operaciones (incluyendo cuentas quemadas/archivadas)
-      return auditData.operations;
+      // Todas las operaciones reales (incluyendo cuentas quemadas/archivadas)
+      return realOperations;
     }
-    return auditData.byAccount[selectedAccount] ?? [];
-  }, [auditData, selectedAccount, activeAccountIds]);
+    return (auditData.byAccount[selectedAccount] ?? []).filter((op) => op.real !== false);
+  }, [auditData, realOperations, selectedAccount, activeAccountIds]);
 
   // Balance real e inicial de la cuenta seleccionada
   const { realBalance, realInitialBalance } = React.useMemo(() => {
@@ -361,12 +384,19 @@ export default function Home() {
     [filteredOps, plans],
   );
 
+  const simulatedTrades: ParsedTrade[] = React.useMemo(() => {
+    const simIds = new Set(simulatedAccounts.map((a) => a.id));
+    return auditData.operations
+      .filter((op) => op.cuentaId && simIds.has(op.cuentaId))
+      .map(operationToParsedTrade);
+  }, [auditData.operations, simulatedAccounts]);
+
   // ─── Balance inicial configurable ─────────────────────────────────
   const [initialBalance, setInitialBalance] = React.useState<number>(50000);
 
   // ─── Tab activo ───────────────────────────────────────────────────
   const [activeTab, setActiveTab] = React.useState<
-    "dashboard" | "guardian" | "table" | "review" | "expenses" | "news"
+    "dashboard" | "guardian" | "table" | "review" | "expenses" | "simulator" | "news"
   >("dashboard");
 
   // ─── Verificar sesión al montar + escuchar cambios ────────────────
@@ -657,6 +687,12 @@ export default function Home() {
                   Icon: Receipt,
                   color: "text-amber-500",
                 },
+                {
+                  id: "simulator",
+                  label: "Simulador",
+                  Icon: FlaskConical,
+                  color: "text-cyan-500",
+                },
               ] as const
             ).map(({ id, label, Icon, color }) => (
               <button
@@ -915,7 +951,7 @@ export default function Home() {
 
           {/* Mobile tabs */}
           <div className="flex md:hidden border-b border-slate-200 dark:border-slate-800 pb-2 gap-4 text-xs font-semibold overflow-x-auto">
-            {(["dashboard", "guardian", "table", "review", "expenses"] as const).map(
+            { (["dashboard", "guardian", "table", "review", "expenses", "simulator"] as const).map(
               (tab) => (
                 <button
                   key={tab}
@@ -933,6 +969,7 @@ export default function Home() {
                       table: `Diario (${parsedTrades.length})`,
                       review: "Estadísticas",
                       expenses: "Fondeo",
+                      simulator: "Simulador",
                     }[tab]
                   }
                 </button>
@@ -981,9 +1018,9 @@ export default function Home() {
                   plans={plans}
                   tableMissing={plansTableMissing}
                   accounts={activeAccounts}
-                  allAccounts={auditData.accounts}
+                  allAccounts={realAccounts}
                   selectedAccountId={selectedAccount === "active" || selectedAccount === "all" ? undefined : selectedAccount}
-                  operations={auditData.operations}
+                  operations={realOperations}
                   userId={selectedTraderId === "me" ? user.id : selectedTraderId}
                   readOnly={isReadOnly}
                   onPlansChanged={() => reloadPlans(selectedTraderId === "me" ? user.id : selectedTraderId)}
@@ -1012,9 +1049,9 @@ export default function Home() {
                   plans={plans}
                   tableMissing={plansTableMissing}
                   accounts={activeAccounts}
-                  allAccounts={auditData.accounts}
+                  allAccounts={realAccounts}
                   selectedAccountId={selectedAccount === "active" || selectedAccount === "all" ? undefined : selectedAccount}
-                  operations={auditData.operations}
+                  operations={realOperations}
                   userId={selectedTraderId === "me" ? user.id : selectedTraderId}
                   readOnly={isReadOnly}
                   onPlansChanged={() => reloadPlans(selectedTraderId === "me" ? user.id : selectedTraderId)}
@@ -1029,7 +1066,7 @@ export default function Home() {
 
               <AccountsManager
                 accounts={auditData.accounts}
-                operations={auditData.operations}
+                operations={realOperations}
                 userId={selectedTraderId === "me" ? user.id : selectedTraderId}
                 readOnly={isReadOnly}
                 onAccountStatusChanged={async () => {
@@ -1092,10 +1129,35 @@ export default function Home() {
           {activeTab === "expenses" && (
             <section className="space-y-4 animate-fadeIn">
               <ExpensesManager
-                accounts={auditData.accounts}
+                accounts={realAccounts}
                 userId={selectedTraderId === "me" ? user.id : selectedTraderId}
                 readOnly={isReadOnly}
                 traderName={viewingTrader?.nombre || viewingTrader?.alias}
+              />
+            </section>
+          )}
+
+          {/* ─── TAB: SIMULADOR (Paper Trading) ─── */}
+          {activeTab === "simulator" && (
+            <section className="space-y-4 animate-fadeIn">
+              <div>
+                <h2 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                  <FlaskConical className="h-5 w-5 text-cyan-500" />
+                  <span>Simulador</span>
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Exámenes de fondeo y competiciones en Paper Trading, separados de tus cuentas reales
+                </p>
+              </div>
+              <SimulatorSection
+                accounts={simulatedAccounts}
+                teamAccounts={teamSimulated}
+                teamMembers={teamMembers}
+                trades={simulatedTrades}
+                userId={selectedTraderId === "me" ? user.id : selectedTraderId}
+                readOnly={isReadOnly}
+                onUpdateTrade={handleUpdateTrade}
+                onChanged={handleRefreshData}
               />
             </section>
           )}

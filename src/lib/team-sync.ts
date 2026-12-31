@@ -1,5 +1,5 @@
 import { createClient } from "@/lib/supabase/client";
-import { Account, Operation, getAuditData as emptyAuditData } from "./operations";
+import { Account, Operation, getAuditData as emptyAuditData, isSimulatedAccount } from "./operations";
 import { accountDisplayName, brokerLabel } from "./account-rules";
 
 export interface UserProfile {
@@ -71,10 +71,12 @@ export async function loadUserDataFromSupabase(userId?: string) {
     // Normalizar Cuentas
     const accounts: Account[] = cuentasValidas.map((a: any) => ({
       id: a.id,
-      // Nombre con la empresa delante para distinguir, p. ej., "Apex · Fondeada 50k (02)" de "Lucid · Evaluación 25k (02)"
-      nombre: accountDisplayName(a.id, a.alias, a.broker),
-      alias: accountDisplayName(a.id, a.alias, a.broker),
-      broker: brokerLabel(a.id, a.broker),
+      userId: a.user_id,
+      // Nombre con la empresa delante para distinguir, p. ej., "Apex · Fondeada 50k (02)" de "Lucid · Evaluación 25k (02)".
+      // Las simuladas conservan su nombre de Paper tal cual ("25k", "LA COMPE"…).
+      nombre: a.tipo === "simulada" ? a.alias || a.id : accountDisplayName(a.id, a.alias, a.broker),
+      alias: a.tipo === "simulada" ? a.alias || a.id : accountDisplayName(a.id, a.alias, a.broker),
+      broker: a.tipo === "simulada" ? "Paper Trading" : brokerLabel(a.id, a.broker),
       tipo: a.tipo || "fondeo",
       balance: Number(a.saldo_actual),
       balanceInicial: Number(a.saldo_inicial),
@@ -90,6 +92,13 @@ export async function loadUserDataFromSupabase(userId?: string) {
       fechaBaja: a.fecha_baja,
       motivoBaja: a.motivo_baja,
       creadaEn: a.created_at,
+      tamano: a.tamano ? Number(a.tamano) : undefined,
+      competicionId: a.competicion_id ?? null,
+      competicionNombre: a.competicion_nombre ?? null,
+      firmaObjetivo: a.firma_objetivo ?? null,
+      examenInicio: a.examen_inicio ?? null,
+      examenPlazoDias: a.examen_plazo_dias ? Number(a.examen_plazo_dias) : null,
+      actualizadaEn: a.updated_at,
     }));
 
     // Normalizar Operaciones
@@ -217,3 +226,76 @@ export async function updateTradeJournalInSupabase(
   }
 }
 
+
+/**
+ * Cuentas simuladas de TODO el equipo (para la tabla de competiciones).
+ * RLS ya permite leer las cuentas de los compañeros; cada uno escribe solo las suyas.
+ * Si supabase_simulador.sql aún no se ha ejecutado, devuelve vacío sin romper la app.
+ */
+export async function loadTeamSimulatedAccounts(): Promise<Account[]> {
+  try {
+    const supabase = createClient();
+    const { data, error } = await supabase
+      .from("trading_accounts")
+      .select("*")
+      .eq("tipo", "simulada");
+    if (error || !data) return [];
+    return data
+      .map((a: any) => ({
+        id: a.id,
+        userId: a.user_id,
+        nombre: a.alias || a.id,
+        alias: a.alias || a.id,
+        broker: "Paper Trading",
+        tipo: "simulada",
+        balance: Number(a.saldo_actual),
+        balanceInicial: Number(a.saldo_inicial),
+        nivelLiquidacion: a.nivel_liquidacion ? Number(a.nivel_liquidacion) : undefined,
+        distanciaDrawdown: a.distancia_drawdown ? Number(a.distancia_drawdown) : undefined,
+        pnlDia: a.pnl_dia ? Number(a.pnl_dia) : undefined,
+        reglas: {
+          drawdownTipo: a.drawdown_tipo,
+          drawdownMax: a.drawdown_max ? Number(a.drawdown_max) : undefined,
+        },
+        activa: a.activa ?? true,
+        creadaEn: a.created_at,
+        tamano: a.tamano ? Number(a.tamano) : undefined,
+        competicionId: a.competicion_id ?? null,
+        competicionNombre: a.competicion_nombre ?? null,
+        firmaObjetivo: a.firma_objetivo ?? null,
+        examenInicio: a.examen_inicio ?? null,
+        examenPlazoDias: a.examen_plazo_dias ? Number(a.examen_plazo_dias) : null,
+        actualizadaEn: a.updated_at,
+      }) as Account)
+      .filter(isSimulatedAccount);
+  } catch {
+    return [];
+  }
+}
+
+/** Configura el examen simulado de una cuenta propia (firma, tamaño, inicio y plazo). */
+export async function updateSimulatedExam(
+  accountId: string,
+  userId: string,
+  updates: {
+    firmaObjetivo?: string | null;
+    tamano?: number;
+    examenInicio?: string | null;
+    examenPlazoDias?: number | null;
+  }
+) {
+  const supabase = createClient();
+  const payload: Record<string, any> = {};
+  if (updates.firmaObjetivo !== undefined) payload.firma_objetivo = updates.firmaObjetivo;
+  if (updates.tamano !== undefined) payload.tamano = updates.tamano;
+  if (updates.examenInicio !== undefined) payload.examen_inicio = updates.examenInicio;
+  if (updates.examenPlazoDias !== undefined) payload.examen_plazo_dias = updates.examenPlazoDias;
+  const { error } = await supabase
+    .from("trading_accounts")
+    .update(payload)
+    .eq("id", accountId)
+    .eq("user_id", userId)
+    .eq("tipo", "simulada");
+  if (error) return { success: false, error: error.message };
+  return { success: true };
+}

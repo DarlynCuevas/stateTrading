@@ -17,6 +17,7 @@ export interface RawExecution {
   price: number;
   time: number; // epoch en milisegundos
   commission?: number | null; // comisión real del broker para esta ejecución, si la da
+  pointValue?: number | null; // valor del punto que da el broker (Paper Trading), si lo da
 }
 
 export interface PairedTrade {
@@ -34,6 +35,7 @@ export interface PairedTrade {
   netPnl: number;
   resultado: "TP" | "SL" | "BE";
   fills: number;
+  pointValue: number; // valor del punto usado (el del broker si lo dio, si no el de la raíz)
 }
 
 export interface OpenPosition {
@@ -96,6 +98,12 @@ export function getPointValue(symbol: string): number {
   return root ? POINT_VALUES[root] : 1;
 }
 
+/** Raíz del símbolo para mostrar/guardar: "COMEX_MINI:MGCG2027" → "MGC", "MNQZ6" → "MNQ". */
+export function symbolRoot(symbol: string): string {
+  const s = cleanSymbol(symbol);
+  return ROOTS.find((r) => s.startsWith(r)) ?? s;
+}
+
 const round2 = (n: number) => Math.round(n * 100) / 100;
 const round6 = (n: number) => Math.round(n * 1e6) / 1e6;
 
@@ -113,6 +121,7 @@ interface Building {
   brokerCommission: number;
   commissionKnown: boolean;
   fills: number;
+  brokerPointValue: number | null;
 }
 
 /**
@@ -161,17 +170,22 @@ export function pairExecutions(
       brokerCommission: commission ?? 0,
       commissionKnown: commission !== null,
       fills: 1,
+      brokerPointValue:
+        e.pointValue != null && Number(e.pointValue) > 0 ? Number(e.pointValue) : null,
     });
 
     const finish = (b: Building) => {
-      const gross = b.dir * (b.exitNotional - b.entryNotional) * pointValue;
+      const pv = b.brokerPointValue ?? pointValue;
+      const gross = b.dir * (b.exitNotional - b.entryNotional) * pv;
       const commission = b.commissionKnown
         ? b.brokerCommission
         : getCommissionPerSide(symbol) * (b.entryQty + b.exitQty);
       const net = round2(gross - commission);
       trades.push({
         id: `${idPrefix}-${b.firstId}`,
-        symbol,
+        // Solo Paper trae pointValue del broker: ahí el símbolo se guarda por raíz (MGC).
+        // Las cuentas reales conservan el símbolo de contrato de siempre (MGCG7…).
+        symbol: b.brokerPointValue != null ? symbolRoot(symbol) : symbol,
         type: b.dir === 1 ? "COMPRA" : "VENTA",
         openTime: new Date(b.openTime).toISOString(),
         closeTime: new Date(b.closeTime).toISOString(),
@@ -184,6 +198,7 @@ export function pairExecutions(
         netPnl: net,
         resultado: net > 0 ? "TP" : net < 0 ? "SL" : "BE",
         fills: b.fills,
+        pointValue: pv,
       });
     };
 
