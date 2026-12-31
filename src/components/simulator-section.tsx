@@ -129,7 +129,7 @@ export function SimulatorSection({
               </div>
               {quemada && (
                 <div className="mt-2 text-[11px] font-bold text-rose-500">
-                  Drawdown perforado: examen quemado
+                  Drawdown perforado: simulación quemada
                 </div>
               )}
             </button>
@@ -407,7 +407,7 @@ function ExamPanel({
             disabled={guardando}
             className="px-3.5 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-600 text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60"
           >
-            {guardando ? "Guardando…" : "Guardar examen"}
+            {guardando ? "Guardando…" : "Guardar simulación"}
           </button>
           {error && <span className="text-xs text-rose-500">{error}</span>}
         </div>

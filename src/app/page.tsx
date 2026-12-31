@@ -1146,7 +1146,7 @@ export default function Home() {
                   <span>Simulador</span>
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Exámenes de fondeo y competiciones en Paper Trading, separados de tus cuentas reales
+                  Simulador de exámenes de fondeo y competiciones en Paper Trading. No es un examen real: va separado de tus cuentas de fondeo
                 </p>
               </div>
               <SimulatorSection
