@@ -95,6 +95,14 @@ export async function POST(req: Request) {
 
       const balanceRecibido = Number(accData.balance) > 0 ? Number(accData.balance) : 0;
 
+      // Cuenta simulada (Paper Trading): el agente la marca y su id lleva prefijo PAPER-
+      // para no chocar con ids de broker real. Nunca se reclasifica a evaluacion/fondeada.
+      const esSimulada =
+        accData.simulada === true || String(accountId).startsWith("PAPER-");
+      if (esSimulada && !String(accountId).startsWith("PAPER-")) {
+        accountId = `PAPER-${accountId}`;
+      }
+
       // Cuenta existente: se conservan su tamaño, alias y nivel de liquidación
       let { data: existingAcc } = await supabase
         .from("trading_accounts")
@@ -103,10 +111,12 @@ export async function POST(req: Request) {
         .eq("user_id", user.id)
         .maybeSingle();
 
-      const esFondeada = /^PA/i.test(accountId) || existingAcc?.tipo === "fondeada";
-      const saldoInicial = existingAcc?.saldo_inicial != null
-        ? Number(existingAcc.saldo_inicial)
-        : inferAccountSize(balanceRecibido);
+      const esFondeada = !esSimulada && (/^PA/i.test(accountId) || existingAcc?.tipo === "fondeada");
+      const saldoInicial = esSimulada && Number(accData.initialBalance) > 0
+        ? Number(accData.initialBalance)
+        : existingAcc?.saldo_inicial != null
+          ? Number(existingAcc.saldo_inicial)
+          : inferAccountSize(balanceRecibido);
       const saldoActual = balanceRecibido || Number(existingAcc?.saldo_actual) || saldoInicial;
 
       // Operaciones: el sincronizador nuevo envía ejecuciones crudas y se emparejan aquí;
@@ -138,6 +148,7 @@ export async function POST(req: Request) {
       // operaciones se archivan como "<id>-R<n>" (inactiva) y la cuenta viva empieza de cero.
       let tradesArchivados = new Set<string>();
       if (
+        !esSimulada &&
         existingAcc &&
         pnlHoy !== null &&
         balanceRecibido > 0 &&
@@ -168,8 +179,11 @@ export async function POST(req: Request) {
         trades = trades.filter((t) => !tradesArchivados.has(t.id));
       }
 
-      // Drawdown según el tamaño: 25k → 1000, 50k → 2000
-      const maxDd = getDefaultDrawdownMax(saldoInicial);
+      // Drawdown según el tamaño: 25k → 1000, 50k → 2000.
+      // En simuladas manda el tamaño de examen guardado (tamano) si el dueño lo cambió.
+      const tamanoExamen =
+        esSimulada && Number(existingAcc?.tamano) > 0 ? Number(existingAcc.tamano) : saldoInicial;
+      const maxDd = getDefaultDrawdownMax(tamanoExamen);
       // El nivel guardado se respeta si es más alto, pero nunca queda por debajo de inicial − drawdown
       // (corrige cuentas creadas con la regla antigua de 1500)
       let nivelLiq = Math.max(
@@ -189,20 +203,35 @@ export async function POST(req: Request) {
 
       const ultimosDos = accountId.slice(-2);
       const tamanoK = `${Math.round(saldoInicial / 1000)}k`;
-      const alias = esFondeada ? `Fondeada ${tamanoK} (${ultimosDos})` : `Evaluación ${tamanoK} (${ultimosDos})`;
+      const alias = esSimulada
+        ? String(accData.name || existingAcc?.alias || accountId)
+        : esFondeada ? `Fondeada ${tamanoK} (${ultimosDos})` : `Evaluación ${tamanoK} (${ultimosDos})`;
 
-      // Cuenta quemada si perfora el nivel de liquidación o pierde el drawdown máximo
+      // Cuenta quemada si perfora el nivel de liquidación o pierde el drawdown máximo.
+      // La simulada no se desactiva sola: la tarjeta del Simulador muestra el estado.
       const drawdownBreached = distanciaDd <= 0 || (saldoInicial - saldoActual) >= maxDd;
-      const isActiva = existingAcc?.activa === false ? false : !drawdownBreached;
+      const isActiva = esSimulada
+        ? existingAcc?.activa !== false
+        : existingAcc?.activa === false ? false : !drawdownBreached;
 
       const { error: accErr } = await supabase.from("trading_accounts").upsert({
         id: accountId,
         user_id: user.id,
-        alias: existingAcc?.alias || alias,
+        // En simuladas el alias sigue al nombre de Paper; en reales se conserva el guardado
+        alias: esSimulada ? alias : existingAcc?.alias || alias,
         // Se recalcula siempre desde el id: corrige las cuentas Lucid guardadas con el "Apex" por defecto
-        broker: brokerLabel(accountId, existingAcc?.broker),
-        tipo: esFondeada ? "fondeada" : "evaluacion",
-        tamano: saldoInicial,
+        broker: esSimulada ? "Paper Trading" : brokerLabel(accountId, existingAcc?.broker),
+        tipo: esSimulada ? "simulada" : esFondeada ? "fondeada" : "evaluacion",
+        tamano: esSimulada ? tamanoExamen : saldoInicial,
+        // Columnas del Simulador: solo se escriben en simuladas para que las cuentas
+        // reales sigan sincronizando aunque aún no se haya ejecutado supabase_simulador.sql.
+        // firma_objetivo/examen_* los fija el dueño en la web: el sync no los toca.
+        ...(esSimulada
+          ? {
+              competicion_id: accData.competicionId || null,
+              competicion_nombre: accData.competicionNombre || null,
+            }
+          : {}),
         saldo_inicial: saldoInicial,
         saldo_actual: saldoActual,
         nivel_liquidacion: nivelLiq,
@@ -228,7 +257,7 @@ export async function POST(req: Request) {
           id: t.id,
           account_id: accountId,
           user_id: user.id,
-          real: true,
+          real: !esSimulada,
           symbol: t.symbol,
           type: t.type,
           open_time: t.openTime,
@@ -239,7 +268,7 @@ export async function POST(req: Request) {
           pnl: t.pnl,
           commission: t.commission,
           net_pnl: t.netPnl,
-          valor_punto: getPointValue(t.symbol),
+          valor_punto: Number(t.pointValue) > 0 ? Number(t.pointValue) : getPointValue(t.symbol),
           resultado: t.resultado,
         }));
         // Upsert en bloque: solo toca columnas del broker, nunca el journaling (setup, errores, lección…)

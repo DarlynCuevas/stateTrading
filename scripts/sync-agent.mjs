@@ -2,8 +2,9 @@
 
 /**
  * StateTrading Desktop Sync Agent
- * Sincroniza las ejecuciones de TradingView Desktop (broker conectado, p. ej. Tradovate)
- * con la base de datos de StateTrading. Solo usa Node.js estándar (v22 o superior).
+ * Sincroniza las ejecuciones de TradingView Desktop (broker conectado, p. ej. Tradovate,
+ * o Paper Trading para el Simulador) con la base de datos de StateTrading.
+ * Solo usa Node.js estándar (v22 o superior).
  *
  * Cómo funciona:
  *  - Se conecta a TradingView Desktop por el puerto de depuración 9222.
@@ -14,6 +15,11 @@
  *
  * El broker solo ofrece las ejecuciones de la sesión en curso (00:00–23:00 de Madrid), así que el
  * sincronizador debe estar abierto mientras operas.
+ *
+ * Paper Trading (Simulador): si el broker activo es Paper, se leen los saldos de TODAS las
+ * cuentas Paper (exámenes y competiciones) y las ejecuciones de la cuenta activa, marcadas
+ * como simuladas. Las operaciones de una competición solo se recogen mientras esa cuenta
+ * esté seleccionada en TradingView. El stop inicial de Paper aún no se captura.
  *
  * Disparos: se queda escuchando los avisos internos de TradingView (orden ejecutada, movida o cancelada).
  * Cuando una entrada se ejecuta apunta su stop INICIAL en .disparos.json y, unos segundos después,
@@ -106,6 +112,64 @@ async function authenticate(email, password) {
 
 // Script que se ejecuta DENTRO de TradingView. Solo hace peticiones de lectura (GET) al broker.
 const EXTRACTOR_SCRIPT = `(async function () {
+
+// Paper Trading: saldos de todas las cuentas y ejecuciones de la activa.
+// Solo lectura: no cambia la cuenta activa ni toca órdenes.
+async function extractPaper(broker, conn) {
+  const warnings = [];
+  const current = broker.currentAccount ? String(broker.currentAccount()) : null;
+  const metas = (await broker.accountsMetainfo()) || [];
+
+  // Ejecuciones de la cuenta activa (allExecutions ignora el resto de cuentas)
+  let executions = [];
+  try {
+    executions = ((await broker.allExecutions()) || []).map((e) => ({
+      id: String(e.id),
+      symbol: String(e.symbol || ""),
+      side: Number(e.side) === 1 ? "buy" : "sell",
+      qty: Math.abs(Number(e.qty)) || 0,
+      price: Number(e.price) || 0,
+      time: Number(e.time) < 1e12 ? Number(e.time) * 1000 : Number(e.time),
+      commission: e.commission != null ? Math.abs(Number(e.commission)) : null,
+      pointValue: Number(e.pointValue) > 0 ? Number(e.pointValue) : null,
+    })).filter((e) => e.id && e.qty > 0 && e.price > 0 && e.symbol);
+  } catch (e) { warnings.push("Paper · ejecuciones: " + e.message); }
+
+  let positions = [];
+  try {
+    positions = ((conn && conn.positions ? await conn.positions() : []) || []).map((p) => ({
+      symbol: String(p.symbol || ""),
+      side: Number(p.side) === 1 ? "buy" : "sell",
+    }));
+  } catch (e) { /* posiciones opcionales */ }
+
+  const out = metas.map((c) => {
+    const id = String(c.id);
+    const esCompeticion = c.groupId === "community" || c.trackingLabel === "paper_contest";
+    const m = String(c.labelLink || "").match(/community-competitions\/([^/?#]+)/);
+    let balance = 0;
+    try { balance = Number(c.wBalance && c.wBalance.value ? c.wBalance.value() : 0) || 0; } catch (e) {}
+    const activa = id === current;
+    return {
+      accountId: "PAPER-" + id,
+      brokerAccountId: id,
+      name: String(c.name || id),
+      simulada: true,
+      competicionId: esCompeticion && m ? m[1] : null,
+      competicionNombre: esCompeticion ? String(c.name || "") : null,
+      initialBalance: Number(c.initialBalance) || 0,
+      balance,
+      executions: activa ? executions : [],
+      instruments: activa ? Array.from(new Set(executions.map((e) => e.symbol))) : [],
+      orders: [],
+      positions: activa ? positions : [],
+      active: activa,
+    };
+  });
+  if (out.length === 0) return { error: "Paper Trading no muestra ninguna cuenta", notReady: true };
+  return { accounts: out, warnings };
+}
+
   try {
     const trading = window.TradingViewApi && window.TradingViewApi._tradingService && window.TradingViewApi._tradingService.trading();
     if (!trading) return { error: "TradingView no tiene activo el panel de trading", notReady: true };
@@ -113,6 +177,10 @@ const EXTRACTOR_SCRIPT = `(async function () {
     if (!broker) return { error: "No hay ningún broker conectado en TradingView", notReady: true };
     const conn = broker._brokerConnection;
     if (!conn || typeof conn._restFetch !== "function" || typeof conn._currentRequestsEnvironment !== "function") {
+      // Sin acceso REST puede ser Paper Trading: se lee por su vía interna.
+      if (broker && typeof broker.accountsMetainfo === "function" && typeof broker.allExecutions === "function") {
+        return await extractPaper(broker, conn);
+      }
       return { error: "Esta versión de TradingView no permite leer el broker (falta el acceso REST)" };
     }
 
@@ -283,6 +351,12 @@ function evaluateIn(target, expression, timeoutMs) {
 const BROKER_CHECK = `(() => { try {
   const b = window.TradingViewApi._tradingService.trading()._activeBroker;
   const c = b && b._brokerConnection;
+  if (!b) return 0;
+  // Paper Trading no expone acceso REST, pero sí cuentas y ejecuciones internas
+  if (typeof b.accountsMetainfo === "function" && typeof b.allExecutions === "function" &&
+      !(c && typeof c._restFetch === "function")) {
+    return b.currentAccount && b.currentAccount() ? 1 : 0;
+  }
   if (!c || typeof c._restFetch !== "function") return 0;
   return (c._accounts || []).length || (b.currentAccount && b.currentAccount() ? 1 : 0);
 } catch (e) { return 0; } })()`;
@@ -528,7 +602,7 @@ function printAccounts(tvData) {
   for (const a of tvData.accounts || []) {
     const syms = a.instruments?.length ? ` [${a.instruments.join(", ")}]` : "";
     console.log(
-      `  · ${a.accountId}: $${Number(a.balance || 0).toLocaleString("es-ES")} · ${a.executions.length} ejecuciones hoy${syms}`
+      `  · ${a.simulada ? (a.name || a.accountId) + " (simulada)" : a.accountId}: $${Number(a.balance || 0).toLocaleString("es-ES")} · ${a.executions.length} ejecuciones${a.simulada ? "" : " hoy"}${syms}`
     );
   }
   for (const w of tvData.warnings || []) console.log(`  ⚠ ${w}`);
@@ -536,7 +610,9 @@ function printAccounts(tvData) {
 
 /** Huella de las ejecuciones: si no cambia, no hay nada nuevo que subir. */
 const fillsKey = (tvData) =>
-  (tvData.accounts || []).map((a) => `${a.accountId}:${a.executions.map((e) => e.id).sort().join(",")}`).join("|");
+  (tvData.accounts || [])
+    .map((a) => `${a.accountId}:${Math.round(Number(a.balance || 0) * 100)}:${a.executions.map((e) => e.id).sort().join(",")}`)
+    .join("|");
 let lastFills = null;
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -617,7 +693,7 @@ async function syncOnce(config, verbose) {
   }
   if (DRY_RUN) {
     console.log("\n(--dry-run) No se ha subido nada. Datos que se enviarían:");
-    console.log(JSON.stringify(tvData.accounts, null, 2).slice(0, 4000));
+    console.log(JSON.stringify(tvData.accounts, null, 2).slice(0, 12000));
     return null;
   }
   // Se inicia sesión en cada ciclo: el token de Supabase caduca a la hora
