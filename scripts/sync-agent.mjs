@@ -146,7 +146,7 @@ async function extractPaper(broker, conn) {
   const out = metas.map((c) => {
     const id = String(c.id);
     const esCompeticion = c.groupId === "community" || c.trackingLabel === "paper_contest";
-    const m = String(c.labelLink || "").match(/community-competitions\/([^/?#]+)/);
+    const m = String(c.labelLink || "").match(/community-competitions\\\/([^\\/?#]+)/);
     let balance = 0;
     try { balance = Number(c.wBalance && c.wBalance.value ? c.wBalance.value() : 0) || 0; } catch (e) {}
     const activa = id === current;
@@ -338,7 +338,13 @@ function evaluateIn(target, expression, timeoutMs) {
       if (data.id !== 1) return;
       clearTimeout(timer);
       ws.close();
-      resolve(data.result?.result?.value);
+      const r = data.result;
+      if (r && r.exceptionDetails) {
+        const d = r.exceptionDetails;
+        reject(new Error("TradingView rechazó la lectura: " + (d.exception?.description || d.text || "excepción sin detalle")));
+        return;
+      }
+      resolve(r?.result?.value);
     };
     ws.onerror = (err) => {
       clearTimeout(timer);
@@ -376,10 +382,22 @@ async function findBrokerTarget() {
 }
 
 async function extractTradingViewData() {
-  const res = await evaluateIn(await findBrokerTarget(), EXTRACTOR_SCRIPT, 60000);
-  if (!res) throw new Error("Respuesta vacía de TradingView");
-  if (res.error) throw res.notReady ? notReady(res.error) : new Error(res.error);
-  return res;
+  // TradingView a veces devuelve vacío en la segunda lectura seguida
+  // (comprobación de broker + extracción): se reintenta unas veces.
+  let ultimoError = null;
+  for (let intento = 1; intento <= 3; intento++) {
+    try {
+      const res = await evaluateIn(await findBrokerTarget(), EXTRACTOR_SCRIPT, 60000);
+      if (!res) throw new Error("Respuesta vacía de TradingView");
+      if (res.error) throw res.notReady ? notReady(res.error) : new Error(res.error);
+      return res;
+    } catch (e) {
+      ultimoError = e;
+      if (e.noAccounts || intento === 3) throw e;
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+  }
+  throw ultimoError;
 }
 
 // ─── Disparos: stop inicial de cada entrada ─────────────────────────────────
