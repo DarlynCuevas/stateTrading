@@ -1,11 +1,11 @@
 "use client";
 
 import * as React from "react";
-import { FlaskConical, Trophy, Target, ShieldAlert, CalendarDays } from "lucide-react";
+import { FlaskConical, Trophy, Target, ShieldAlert, CalendarDays, Trash2 } from "lucide-react";
 import type { Account } from "@/lib/operations";
 import type { ParsedTrade } from "@/lib/types";
 import type { UserProfile } from "@/lib/team-sync";
-import { updateSimulatedExam } from "@/lib/team-sync";
+import { updateSimulatedExam, deleteSimulatedAccount } from "@/lib/team-sync";
 import { getFirmRules, getDefaultDrawdownMax } from "@/lib/account-rules";
 import { tradingDayKey, currentTradingDayKey } from "@/lib/trading-day";
 import { TradesTable } from "@/components/trades-table";
@@ -136,6 +136,19 @@ export function SimulatorSection({
           );
         })}
       </div>
+
+      {/* Eliminar la simulación seleccionada (solo cuentas propias) */}
+      {selected && !readOnly && (
+        <DeleteSimulationPanel
+          key={selected.id}
+          account={selected}
+          userId={userId}
+          onDeleted={() => {
+            setSelectedId(null);
+            onChanged?.();
+          }}
+        />
+      )}
 
       {/* Examen de la cuenta seleccionada */}
       {selected && !selected.competicionId && (
@@ -412,6 +425,75 @@ function ExamPanel({
           {error && <span className="text-xs text-rose-500">{error}</span>}
         </div>
       )}
+    </section>
+  );
+}
+
+function DeleteSimulationPanel({
+  account,
+  userId,
+  onDeleted,
+}: {
+  account: Account;
+  userId: string;
+  onDeleted: () => void;
+}) {
+  const [confirmando, setConfirmando] = React.useState(false);
+  const [eliminando, setEliminando] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(null);
+
+  const eliminar = async () => {
+    setEliminando(true);
+    setError(null);
+    const res = await deleteSimulatedAccount(account.id, userId);
+    setEliminando(false);
+    if (!res.success) {
+      setError(res.error || "No se pudo eliminar la simulación.");
+      return;
+    }
+    onDeleted();
+  };
+
+  if (!confirmando) {
+    return (
+      <div className="flex justify-end">
+        <button
+          onClick={() => setConfirmando(true)}
+          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-rose-200 dark:border-rose-500/30 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 text-xs font-semibold transition-colors cursor-pointer"
+        >
+          <Trash2 className="h-3.5 w-3.5" /> Eliminar simulación
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <section className="rounded-2xl border border-rose-200 dark:border-rose-500/30 bg-rose-50 dark:bg-rose-500/5 p-4 space-y-3">
+      <p className="text-xs text-slate-700 dark:text-slate-300">
+        ¿Eliminar la simulación <strong>«{account.nombre}»</strong>? Se borrarán
+        esta cuenta simulada y sus operaciones de la base de datos. No afecta a
+        TradingView ni a tus cuentas reales de fondeo. Si la cuenta sigue
+        existiendo en Paper Trading, el sincronizador la volverá a crear en la
+        próxima sincronización.
+      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          onClick={eliminar}
+          disabled={eliminando}
+          className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60"
+        >
+          <Trash2 className="h-3.5 w-3.5" />
+          {eliminando ? "Eliminando…" : "Sí, eliminar simulación"}
+        </button>
+        <button
+          onClick={() => setConfirmando(false)}
+          disabled={eliminando}
+          className="px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60"
+        >
+          Cancelar
+        </button>
+        {error && <span className="text-xs text-rose-500">{error}</span>}
+      </div>
     </section>
   );
 }
