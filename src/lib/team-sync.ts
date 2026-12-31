@@ -299,3 +299,36 @@ export async function updateSimulatedExam(
   if (error) return { success: false, error: error.message };
   return { success: true };
 }
+
+/**
+ * Elimina una cuenta simulada propia y sus operaciones simuladas.
+ * Los filtros garantizan que nunca toca cuentas reales ni de compañeros,
+ * además de la RLS equipo-lee / dueño-escribe.
+ */
+export async function deleteSimulatedAccount(accountId: string, userId: string) {
+  try {
+    const supabase = createClient();
+    const { error: tradesError } = await supabase
+      .from("trades")
+      .delete()
+      .eq("account_id", accountId)
+      .eq("user_id", userId)
+      .eq("real", false);
+    if (tradesError) return { success: false, error: tradesError.message };
+
+    const { data, error } = await supabase
+      .from("trading_accounts")
+      .delete()
+      .eq("id", accountId)
+      .eq("user_id", userId)
+      .eq("tipo", "simulada")
+      .select("id");
+    if (error) return { success: false, error: error.message };
+    if (!data || data.length === 0) {
+      return { success: false, error: "No se encontró esa cuenta simulada entre las tuyas." };
+    }
+    return { success: true };
+  } catch (err: any) {
+    return { success: false, error: err.message };
+  }
+}
