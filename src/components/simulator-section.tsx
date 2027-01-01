@@ -140,7 +140,6 @@ export function SimulatorSection({
       {/* Eliminar la simulación seleccionada (solo cuentas propias) */}
       {selected && !readOnly && (
         <DeleteSimulationPanel
-          key={selected.id}
           account={selected}
           userId={userId}
           onDeleted={() => {
@@ -153,7 +152,6 @@ export function SimulatorSection({
       {/* Examen de la cuenta seleccionada */}
       {selected && !selected.competicionId && (
         <ExamPanel
-          key={selected.id}
           account={selected}
           trades={selectedTrades}
           userId={userId}
@@ -260,6 +258,16 @@ function ExamPanel({
   const [plazo, setPlazo] = React.useState(String(account.examenPlazoDias || 14));
   const [guardando, setGuardando] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+
+  // Sin key en el padre (remontar duplicaba el panel en pantalla): al cambiar
+  // de cuenta se sincroniza el formulario con los datos de la nueva.
+  React.useEffect(() => {
+    setFirma(account.firmaObjetivo || "Apex");
+    setTamanoSel(String(account.tamano || account.balanceInicial));
+    setInicio(account.examenInicio || currentTradingDayKey());
+    setPlazo(String(account.examenPlazoDias || 14));
+    setError(null);
+  }, [account.id, account.firmaObjetivo, account.tamano, account.balanceInicial, account.examenInicio, account.examenPlazoDias]);
 
   const reglas = getFirmRules(account.firmaObjetivo || firma, tamano, false);
   const beneficio = account.balance - account.balanceInicial;
@@ -441,6 +449,13 @@ function DeleteSimulationPanel({
   const [confirmando, setConfirmando] = React.useState(false);
   const [eliminando, setEliminando] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+
+  // Sin key en el padre (remontar duplicaba el botón en pantalla): al cambiar
+  // de cuenta se cierra la confirmación y se limpia el error.
+  React.useEffect(() => {
+    setConfirmando(false);
+    setError(null);
+  }, [account.id]);
 
   const eliminar = async () => {
     setEliminando(true);
